@@ -36,8 +36,12 @@ const initialState: TabsState = {
   tabs: [firstTab],
 };
 
-function createTab(existingCount: number, payload?: Partial<QueryTab>): QueryTab {
-  const index = existingCount + 1;
+function createTab(existingTabs: readonly QueryTab[], payload?: Partial<QueryTab>): QueryTab {
+  const existingIds = new Set(existingTabs.map((tab) => tab.id));
+  let index = existingTabs.length + 1;
+  while (existingIds.has(`query-${index}`)) {
+    index += 1;
+  }
   return {
     dirty: false,
     id: `query-${index}`,
@@ -52,12 +56,12 @@ const tabsSlice = createSlice({
   initialState,
   reducers: {
     addTab(state, action: PayloadAction<Partial<QueryTab> | undefined>) {
-      const tab = createTab(state.tabs.length, action.payload);
+      const tab = createTab(state.tabs, action.payload);
       state.tabs.push(tab);
       state.activeTabId = tab.id;
     },
     newTab(state, action: PayloadAction<Partial<QueryTab> | undefined>) {
-      const tab = createTab(state.tabs.length, action.payload);
+      const tab = createTab(state.tabs, action.payload);
       state.tabs.push(tab);
       state.activeTabId = tab.id;
     },

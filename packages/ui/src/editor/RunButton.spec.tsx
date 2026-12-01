@@ -139,4 +139,175 @@ describe('RunButton', () => {
       executionId: capturedExecutionId,
     });
   });
+
+  it('execução de update abre modal de confirmação e cancelar aborta sem enviar ao Tauri', () => {
+    const store = createTestStore();
+    const invoker = vi.fn() as unknown as ExecutionInvoker;
+
+    render(
+      <Provider store={store}>
+        <RunButton
+          connectionId="conn-dev"
+          invoker={invoker}
+          sql="update dbo.Clientes set Ativo = 0 where ClienteID = 10"
+        />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Executar consulta' }));
+
+    const dialog = screen.getByTestId('confirm-dialog');
+    expect(dialog.getAttribute('data-severity')).toBe('medium');
+    expect(invoker).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    expect(screen.queryByTestId('confirm-dialog')).toBeNull();
+    expect(invoker).not.toHaveBeenCalled();
+    expect(store.getState().execution.status).toBe('idle');
+  });
+
+  it('update sem where exige digitar CONFIRMAR e confirmar envia execute_query ao Tauri', async () => {
+    const store = createTestStore();
+    const invoker = vi.fn(async (_command: string, payload?: unknown) => {
+      const { options } = payload as { options: { executionId: string } };
+      return {
+        columns: [],
+        durationMs: 11,
+        executionId: options.executionId,
+        rows: [],
+        rowsAffected: 15,
+      };
+    }) as unknown as ExecutionInvoker;
+
+    render(
+      <Provider store={store}>
+        <RunButton
+          connectionId="conn-dev"
+          invoker={invoker}
+          sql="update dbo.Clientes set Ativo = 0"
+        />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Executar consulta' }));
+
+    const dialog = screen.getByTestId('confirm-dialog');
+    expect(dialog.getAttribute('data-severity')).toBe('high');
+    expect(invoker).not.toHaveBeenCalled();
+
+    const input = screen.getByTestId('confirm-input');
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Confirmar e executar',
+    }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    fireEvent.change(input, { target: { value: 'CONFIRMAR' } });
+    expect(confirmBtn.disabled).toBe(false);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(store.getState().execution.status).toBe('success');
+    });
+
+    expect(invoker).toHaveBeenCalledWith('execute_query', {
+      options: expect.objectContaining({ connectionId: 'conn-dev' }),
+      sql: 'update dbo.Clientes set Ativo = 0',
+    });
+  });
+
+  it('comando DDL (drop table) exige digitar nome do objeto antes de enviar ao Tauri', async () => {
+    const store = createTestStore();
+    const invoker = vi.fn(async (_command: string, payload?: unknown) => {
+      const { options } = payload as { options: { executionId: string } };
+      return {
+        columns: [],
+        durationMs: 6,
+        executionId: options.executionId,
+        rows: [],
+        rowsAffected: 0,
+      };
+    }) as unknown as ExecutionInvoker;
+
+    render(
+      <Provider store={store}>
+        <RunButton invoker={invoker} sql="drop table dbo.Clientes" />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Executar consulta' }));
+
+    const input = screen.getByTestId('confirm-input');
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Confirmar e executar',
+    }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+    expect(invoker).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: 'dbo.Clientes' } });
+    expect(confirmBtn.disabled).toBe(false);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(store.getState().execution.status).toBe('success');
+    });
+
+    expect(invoker).toHaveBeenCalledWith('execute_query', {
+      options: expect.objectContaining({ timeoutMs: 30_000 }),
+      sql: 'drop table dbo.Clientes',
+    });
+  });
+
+  it('execução de update em produção exige digitar CONFIRMAR EM PRODUÇÃO', async () => {
+    const store = createTestStore();
+    const invoker = vi.fn(async (_command: string, payload?: unknown) => {
+      const { options } = payload as { options: { executionId: string } };
+      return {
+        columns: [],
+        durationMs: 9,
+        executionId: options.executionId,
+        rows: [],
+        rowsAffected: 1,
+      };
+    }) as unknown as ExecutionInvoker;
+
+    render(
+      <Provider store={store}>
+        <RunButton
+          connectionId="conn-prod"
+          environment="production"
+          invoker={invoker}
+          sql="update dbo.Clientes set Ativo = 0 where ClienteID = 10"
+        />
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Executar consulta' }));
+
+    const dialog = screen.getByTestId('confirm-dialog');
+    expect(dialog.getAttribute('data-severity')).toBe('high');
+
+    const input = screen.getByTestId('confirm-input');
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Confirmar e executar',
+    }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    // CONFIRMAR simples não libera em produção
+    fireEvent.change(input, { target: { value: 'CONFIRMAR' } });
+    expect(confirmBtn.disabled).toBe(true);
+
+    // Frase completa de produção libera e executa
+    fireEvent.change(input, { target: { value: 'CONFIRMAR EM PRODUÇÃO' } });
+    expect(confirmBtn.disabled).toBe(false);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(store.getState().execution.status).toBe('success');
+    });
+
+    expect(invoker).toHaveBeenCalledWith('execute_query', {
+      options: expect.objectContaining({ connectionId: 'conn-prod' }),
+      sql: 'update dbo.Clientes set Ativo = 0 where ClienteID = 10',
+    });
+  });
 });

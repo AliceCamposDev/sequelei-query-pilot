@@ -353,6 +353,8 @@ export function App() {
       <header
         className={`topbar ${isProduction ? 'topbar-production' : ''}`}
         aria-label="Barra superior"
+        data-environment={activeConnection?.environment ?? 'dev'}
+        data-testid="topbar"
       >
         <div className="brand-lockup">
           <span className="brand-mark" aria-hidden="true">
@@ -371,7 +373,14 @@ export function App() {
           onClick={() => setConnectionsOpen(true)}
         >
           <span className="status-dot" aria-hidden="true" />
-          <span>{isProduction ? '🔒 SQL Server' : 'SQL Server'}</span>
+          <span>
+            {isProduction && (
+              <span data-testid="production-lock" aria-label="Ambiente de produção">
+                🔒{' '}
+              </span>
+            )}
+            SQL Server
+          </span>
           <span className="connection-name">
             {activeConnection ? activeConnection.name : 'desenvolvimento'}
           </span>
@@ -449,6 +458,7 @@ export function App() {
             actionNode={
               <RunButton
                 {...(activeConnection ? { connectionId: activeConnection.id } : {})}
+                environment={activeConnection?.environment ?? 'dev'}
                 selectedSql={selectedSql}
                 sql={activeTab.sql}
               />

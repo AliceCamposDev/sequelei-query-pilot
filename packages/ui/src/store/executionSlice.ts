@@ -44,6 +44,8 @@ export const defaultExecutionState: ExecutionState = {
   warnings: [],
 };
 
+export const MAX_EXECUTION_MESSAGES = 200;
+
 let messageSeq = 1;
 
 function makeMessage(level: ExecutionMessageLevel, text: string): ExecutionMessage {
@@ -52,6 +54,17 @@ function makeMessage(level: ExecutionMessageLevel, text: string): ExecutionMessa
   const id = `msg-${messageSeq}`;
   messageSeq += 1;
   return { id, level, text, timestamp };
+}
+
+function appendMessage(
+  messages: ExecutionMessage[],
+  level: ExecutionMessageLevel,
+  text: string,
+): void {
+  messages.push(makeMessage(level, text));
+  if (messages.length > MAX_EXECUTION_MESSAGES) {
+    messages.splice(0, messages.length - MAX_EXECUTION_MESSAGES);
+  }
 }
 
 const executionSlice = createSlice({
@@ -77,16 +90,16 @@ const executionSlice = createSlice({
       state.durationMs = null;
 
       const sqlPreview = action.payload.executableSql.replace(/\s+/g, ' ').trim().slice(0, 140);
-      state.messages.push(
-        makeMessage('info', `Executando consulta (${action.payload.executionId}): ${sqlPreview}`),
+      appendMessage(
+        state.messages,
+        'info',
+        `Executando consulta (${action.payload.executionId}): ${sqlPreview}`,
       );
       if (action.payload.nolockApplied) {
-        state.messages.push(
-          makeMessage('info', 'NOLOCK aplicado automaticamente na cópia enviada.'),
-        );
+        appendMessage(state.messages, 'info', 'NOLOCK aplicado automaticamente na cópia enviada.');
       }
       for (const warning of action.payload.warnings) {
-        state.messages.push(makeMessage('warning', warning));
+        appendMessage(state.messages, 'warning', warning);
       }
     },
     completeExecution(state, action: PayloadAction<ExecuteQueryResponse>) {
@@ -98,11 +111,10 @@ const executionSlice = createSlice({
       state.result = action.payload;
       state.durationMs = action.payload.durationMs;
       state.error = null;
-      state.messages.push(
-        makeMessage(
-          'success',
-          `Consulta concluída em ${action.payload.durationMs}ms (${action.payload.rows.length} linha(s), ${action.payload.rowsAffected} afetada(s)).`,
-        ),
+      appendMessage(
+        state.messages,
+        'success',
+        `Consulta concluída em ${action.payload.durationMs}ms (${action.payload.rows.length} linha(s), ${action.payload.rowsAffected} afetada(s)).`,
       );
     },
     failExecution(state, action: PayloadAction<{ error: string; executionId: string }>) {
@@ -112,14 +124,14 @@ const executionSlice = createSlice({
       state.status = 'error';
       state.activeExecutionId = null;
       state.error = action.payload.error;
-      state.messages.push(makeMessage('error', `Erro na execução: ${action.payload.error}`));
+      appendMessage(state.messages, 'error', `Erro na execução: ${action.payload.error}`);
     },
     cancelExecution(state) {
       if (state.status !== 'running') return;
       state.status = 'cancelled';
       state.activeExecutionId = null;
       state.error = null;
-      state.messages.push(makeMessage('warning', 'Execução cancelada pelo usuário.'));
+      appendMessage(state.messages, 'warning', 'Execução cancelada pelo usuário.');
     },
     startPlanLoad(state) {
       state.planLoading = true;

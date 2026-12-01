@@ -344,4 +344,67 @@ describe('App integration', () => {
       (screen.getByRole('textbox', { name: 'Monaco SQL editor' }) as HTMLTextAreaElement).value,
     ).toBe('select top 50 * from dbo.Pedidos;');
   });
+
+  it('conexão marcada como production exibe cadeado e classe topbar-production (--cotton-candy) e exige CONFIRMAR EM PRODUÇÃO no update', async () => {
+    const invoke = vi.fn(async (command: string, payload?: unknown) => {
+      if (command === 'ping') return 'pong';
+      if (command === 'load_app_state') return { activeTabId: null, tabs: [] };
+      if (command === 'list_saved_queries') return [];
+      if (command === 'get_databases') return [{ name: 'ProdDB', state: 'ONLINE' }];
+      if (command === 'list_connections') {
+        return [
+          {
+            authType: 'sql',
+            createdAt: '2026-12-01 10:00:00',
+            database: 'ProdDB',
+            encrypt: true,
+            environment: 'production',
+            host: 'sql-prod.empresa.local',
+            id: 'conn-prod-1',
+            name: 'ERP Produção',
+            port: 1433,
+            trustServerCertificate: false,
+            username: 'svc_ro',
+          },
+        ];
+      }
+      if (command === 'execute_query') {
+        const { options } = payload as { options: { executionId: string } };
+        return {
+          columns: [],
+          durationMs: 12,
+          executionId: options.executionId,
+          rows: [],
+          rowsAffected: 1,
+        };
+      }
+      return undefined;
+    });
+
+    window.__TAURI__ = {
+      core: {
+        invoke: invoke as unknown as <T>(command: string, payload?: unknown) => Promise<T>,
+      },
+    };
+
+    renderApp();
+
+    // Cadeado visível e topbar com classe de produção (--cotton-candy no CSS)
+    expect(await screen.findByTestId('production-lock')).not.toBeNull();
+    const topbar = screen.getByTestId('topbar');
+    expect(topbar.className).toContain('topbar-production');
+    expect(topbar.getAttribute('data-environment')).toBe('production');
+
+    // Execução de update exige digitar CONFIRMAR EM PRODUÇÃO
+    const editor = screen.getByRole('textbox', {
+      name: 'Monaco SQL editor',
+    }) as HTMLTextAreaElement;
+    fireEvent.change(editor, {
+      target: { value: 'update dbo.Clientes set Ativo = 0 where Id = 1' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Executar consulta' }));
+    const confirmInput = screen.getByTestId('confirm-input') as HTMLInputElement;
+    expect(confirmInput.placeholder).toBe('CONFIRMAR EM PRODUÇÃO');
+  });
 });
