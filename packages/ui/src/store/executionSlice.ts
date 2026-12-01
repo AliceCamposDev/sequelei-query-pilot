@@ -1,6 +1,7 @@
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
 import type { ExecuteQueryResponse } from '../services/execution';
+import type { ExecutionPlanDto } from '../services/executionPlan';
 
 export type ExecutionStatus = 'cancelled' | 'error' | 'idle' | 'running' | 'success';
 
@@ -20,6 +21,9 @@ export interface ExecutionState {
   lastExecutableSql: string | null;
   messages: ExecutionMessage[];
   nolockApplied: boolean;
+  plan: ExecutionPlanDto | null;
+  planError: string | null;
+  planLoading: boolean;
   result: ExecuteQueryResponse | null;
   status: ExecutionStatus;
   warnings: string[];
@@ -32,6 +36,9 @@ export const defaultExecutionState: ExecutionState = {
   lastExecutableSql: null,
   messages: [],
   nolockApplied: false,
+  plan: null,
+  planError: null,
+  planLoading: false,
   result: null,
   status: 'idle',
   warnings: [],
@@ -114,6 +121,19 @@ const executionSlice = createSlice({
       state.error = null;
       state.messages.push(makeMessage('warning', 'Execução cancelada pelo usuário.'));
     },
+    startPlanLoad(state) {
+      state.planLoading = true;
+      state.planError = null;
+    },
+    setExecutionPlan(state, action: PayloadAction<ExecutionPlanDto>) {
+      state.planLoading = false;
+      state.planError = null;
+      state.plan = action.payload;
+    },
+    failPlanLoad(state, action: PayloadAction<string>) {
+      state.planLoading = false;
+      state.planError = action.payload;
+    },
     clearExecutionMessages(state) {
       state.messages = [];
     },
@@ -128,8 +148,11 @@ export const {
   clearExecutionMessages,
   completeExecution,
   failExecution,
+  failPlanLoad,
   resetExecution,
+  setExecutionPlan,
   startExecution,
+  startPlanLoad,
 } = executionSlice.actions;
 
 export const executionReducer = executionSlice.reducer;

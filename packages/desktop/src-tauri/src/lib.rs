@@ -4,10 +4,14 @@ use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 mod app_state;
+mod audit_log;
 mod connections;
 mod credential_store;
+mod execution_plan;
+mod file_export;
 mod metadata;
 mod query_execution;
+mod saved_queries;
 mod sql_connection;
 
 pub use app_state::{
@@ -15,6 +19,16 @@ pub use app_state::{
     save_app_state_to_db, save_app_state_to_path, AppStateError, PersistedAppState,
     PersistedQueryTab, PersistedTabCursor, PersistedTabScroll,
 };
+pub use audit_log::{
+    format_utc_iso8601, init_audit_log_schema, list_execution_logs as query_execution_logs,
+    log_execution, AuditLogEntry, AuditLogError, AuditStatus, LogRotationConfig, NewAuditLogEntry,
+    RotatingAuditLogger, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_RETENTION_DAYS,
+};
+pub use execution_plan::{
+    get_execution_plan_with_executor, parse_showplan_xml, ExecutionPlan, ExecutionPlanError,
+    PlanOperator, EXPENSIVE_OPERATOR_THRESHOLD_PERCENT,
+};
+pub use file_export::{resolve_export_path, save_file_to_disk, FileExportError};
 
 pub use connections::{
     ConnectionEnvironment, ConnectionManager, ConnectionManagerError, ConnectionSummary,
@@ -32,6 +46,11 @@ pub use metadata::{
 pub use query_execution::{
     stream_result_chunks, ExecuteQueryOptions, ExecuteQueryResponse, ExecutionRegistry,
     ResultChunk, DEFAULT_QUERY_TIMEOUT_MS, DEFAULT_RESULT_CHUNK_SIZE,
+};
+pub use saved_queries::{
+    delete_saved_query, init_saved_queries_schema, list_saved_queries, list_saved_query_versions,
+    save_query, SaveQueryPayload, SavedQuery, SavedQueryError, SavedQueryVersion,
+    MAX_SAVED_QUERY_VERSIONS,
 };
 pub use sql_connection::{
     connect_sql_server, connect_with_options, create_sql_server_pool, execute_query,
@@ -286,24 +305,142 @@ async fn execute_query_command(
     registry: State<'_, ExecutionRegistry>,
 ) -> Result<ExecuteQueryResponse, String> {
     let opts = options.unwrap_or_default();
+    let requested_exec_id = opts.execution_id.clone();
     let connection_options = resolve_execution_options_for_app(&app, opts.connection_id.as_deref())?;
+    let database_name = connection_options.database.clone();
 
     let mut client = connect_with_options(&connection_options)
         .await
         .map_err(|error| error.to_string())?;
 
-    let response = registry
+    let started = std::time::Instant::now();
+    let exec_result = registry
         .execute_with_registry(&mut client, &sql, opts)
+        .await;
+
+    match exec_result {
+        Ok(response) => {
+            record_audit_log(
+                &app,
+                NewAuditLogEntry {
+                    correlation_id: response.execution_id.clone(),
+                    query_text: sql,
+                    database: database_name,
+                    status: AuditStatus::Success,
+                    duration_ms: response.duration_ms,
+                    rows_affected: Some(response.rows_affected),
+                    error_message: None,
+                },
+            );
+
+            if response.rows.len() > DEFAULT_RESULT_CHUNK_SIZE {
+                stream_result_chunks(&response, DEFAULT_RESULT_CHUNK_SIZE, |chunk| {
+                    let _ = app.emit("query-result-chunk", &chunk);
+                });
+            }
+
+            Ok(response)
+        }
+        Err(error) => {
+            let status = if matches!(error, SqlConnectionError::Cancelled) {
+                AuditStatus::Cancelled
+            } else {
+                AuditStatus::Error
+            };
+            let error_msg = error.to_string();
+            record_audit_log(
+                &app,
+                NewAuditLogEntry {
+                    correlation_id: requested_exec_id
+                        .unwrap_or_else(|| "exec-error".to_string()),
+                    query_text: sql,
+                    database: database_name,
+                    status,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    rows_affected: None,
+                    error_message: Some(error_msg.clone()),
+                },
+            );
+            Err(error_msg)
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_execution_plan(
+    sql: String,
+    connection_id: Option<String>,
+    app: AppHandle,
+) -> Result<ExecutionPlan, String> {
+    let connection_options = resolve_execution_options_for_app(&app, connection_id.as_deref())?;
+    let mut client = connect_with_options(&connection_options)
         .await
         .map_err(|error| error.to_string())?;
 
-    if response.rows.len() > DEFAULT_RESULT_CHUNK_SIZE {
-        stream_result_chunks(&response, DEFAULT_RESULT_CHUNK_SIZE, |chunk| {
-            let _ = app.emit("query-result-chunk", &chunk);
-        });
-    }
+    get_execution_plan_with_executor(&mut client, &sql)
+        .await
+        .map_err(|error| error.to_string())
+}
 
-    Ok(response)
+#[tauri::command]
+fn save_file(path: String, content: String, app: AppHandle) -> Result<String, String> {
+    let base_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    let resolved = resolve_export_path(&base_dir, &path).map_err(|error| error.to_string())?;
+    let saved = save_file_to_disk(&resolved, &content).map_err(|error| error.to_string())?;
+    Ok(saved.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_execution_logs(
+    limit: Option<usize>,
+    app: AppHandle,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let db = open_app_database(&app)?;
+    query_execution_logs(&db, limit.unwrap_or(100)).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "list_saved_queries")]
+fn list_saved_queries_command(app: AppHandle) -> Result<Vec<SavedQuery>, String> {
+    let db = open_app_database(&app)?;
+    list_saved_queries(&db).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "save_query")]
+fn save_query_command(
+    payload: SaveQueryPayload,
+    app: AppHandle,
+) -> Result<SavedQuery, String> {
+    let db = open_app_database(&app)?;
+    save_query(&db, payload).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "delete_saved_query")]
+fn delete_saved_query_command(id: String, app: AppHandle) -> Result<(), String> {
+    let db = open_app_database(&app)?;
+    delete_saved_query(&db, &id).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "list_saved_query_versions")]
+fn list_saved_query_versions_command(
+    id: String,
+    app: AppHandle,
+) -> Result<Vec<SavedQueryVersion>, String> {
+    let db = open_app_database(&app)?;
+    list_saved_query_versions(&db, &id).map_err(|error| error.to_string())
+}
+
+fn record_audit_log(app: &AppHandle, entry: NewAuditLogEntry) {
+    if let Ok(db) = open_app_database(app) {
+        if let Ok(saved) = log_execution(&db, &entry) {
+            if let Ok(app_dir) = app.path().app_data_dir() {
+                let logger = RotatingAuditLogger::new(LogRotationConfig::new(app_dir.join("logs")));
+                let _ = logger.append(&saved);
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -391,6 +528,8 @@ fn open_app_database(app: &AppHandle) -> Result<Connection, String> {
         .map_err(|error| error.to_string())?;
 
     init_app_state_schema(&connection).map_err(|error| error.to_string())?;
+    init_audit_log_schema(&connection).map_err(|error| error.to_string())?;
+    init_saved_queries_schema(&connection).map_err(|error| error.to_string())?;
 
     Ok(connection)
 }
@@ -409,20 +548,27 @@ pub fn run() {
             create_connection,
             create_database,
             delete_connection,
+            delete_saved_query_command,
             execute_query_command,
             get_columns,
             get_databases,
+            get_execution_plan,
             get_foreign_keys,
             get_procedures,
             get_tables,
             get_views,
             invalidate_metadata_cache,
             list_connections,
+            list_execution_logs,
+            list_saved_queries_command,
+            list_saved_query_versions_command,
             load_app_state,
             load_preferences,
             ping_command,
             save_app_state,
+            save_file,
             save_preference,
+            save_query_command,
             test_connection
         ])
         .run(tauri::generate_context!())

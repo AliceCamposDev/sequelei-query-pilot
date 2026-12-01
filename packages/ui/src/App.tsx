@@ -2,24 +2,33 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ConnectionManagerDialog } from './components/ConnectionManagerDialog';
+import { SaveQueryDialog } from './components/SaveQueryDialog';
 import { ExecutionOutput } from './editor/ExecutionOutput';
 import { RunButton } from './editor/RunButton';
 import { SqlEditor } from './editor/SqlEditor';
 import { TabBar } from './editor/TabBar';
 import { ObjectTree } from './explorer/ObjectTree';
+import { SavedQueriesList } from './explorer/SavedQueriesList';
 import { useConnections } from './hooks/useConnections';
 import {
   createExplorerDatabase,
   loadExplorerDatabases,
   refreshMetadataCache,
 } from './services/metadata';
+import {
+  deleteSavedQueryCommand,
+  listSavedQueriesCommand,
+  saveQueryCommand,
+} from './services/savedQueries';
 import { resetExplorer, setExplorerError, setNodes } from './store/explorerSlice';
 import { setTheme } from './store/preferencesSlice';
+import { removeSavedQuery, setSavedQueries, upsertSavedQuery } from './store/savedQueriesSlice';
 import { closeTab, hydrateTabs, newTab, setActiveTab, updateTabSql } from './store/tabsSlice';
 import { loadAppState } from './store/tabsSync';
 import { usePreference } from './store/usePreference';
 
 import type { ConnectionSummary } from './services/connections';
+import type { SavedQueryDto, SaveQueryInput } from './services/savedQueries';
 import type { AppDispatch, RootState } from './store/store';
 
 type TauriInvoke = <T>(command: string, payload?: unknown) => Promise<T>;
@@ -58,6 +67,7 @@ export function App() {
   const [status, setStatus] = useState('Conectando ao shell Tauri...');
   const [selectedSql, setSelectedSql] = useState('');
   const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
   const [chatMessage, setChatMessage] = useState('');
   const [chatHistory, setChatHistory] = useState<
@@ -66,6 +76,7 @@ export function App() {
   const dispatch = useDispatch<AppDispatch>();
   const theme = usePreference('theme');
   const execution = useSelector((state: RootState) => state.execution);
+  const savedQueries = useSelector((state: RootState) => state.savedQueries.items);
   const { activeTabId, tabs } = useSelector((state: RootState) => state.tabs);
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0]!;
   const {
@@ -144,6 +155,31 @@ export function App() {
       active = false;
     };
   }, [dispatch]);
+
+  useEffect(() => {
+    let active = true;
+    void listSavedQueriesCommand()
+      .then((items) => {
+        if (active) {
+          dispatch(setSavedQueries(items));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [dispatch]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        setSaveDialogOpen(true);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -290,6 +326,26 @@ export function App() {
     await loadRealDatabases(connectionId, true);
   };
 
+  const handleSaveQuery = async (payload: SaveQueryInput) => {
+    const saved = await saveQueryCommand(payload);
+    dispatch(upsertSavedQuery(saved));
+  };
+
+  const handleOpenSavedQuery = (query: SavedQueryDto) => {
+    dispatch(
+      newTab({
+        id: `saved-${query.id}-${Date.now()}`,
+        sql: query.sql,
+        title: query.name,
+      }),
+    );
+  };
+
+  const handleDeleteSavedQuery = async (id: string) => {
+    await deleteSavedQueryCommand(id);
+    dispatch(removeSavedQuery(id));
+  };
+
   const isProduction = activeConnection?.environment === 'production';
 
   return (
@@ -362,6 +418,14 @@ export function App() {
             onAskAi={handleAskAi}
             onSelectTop1000={handleSelectTop1000}
           />
+          <SavedQueriesList
+            items={savedQueries}
+            onDeleteQuery={(id) => {
+              void handleDeleteSavedQuery(id);
+            }}
+            onOpenQuery={handleOpenSavedQuery}
+            onRequestSave={() => setSaveDialogOpen(true)}
+          />
         </aside>
 
         <ResizeHandle
@@ -410,7 +474,11 @@ export function App() {
             onPointerDown={startResultsResize}
             onAdjust={adjustResultsHeight}
           />
-          <ExecutionOutput />
+          <ExecutionOutput
+            {...(activeConnection ? { connectionId: activeConnection.id } : {})}
+            sql={selectedSql.trim() || activeTab.sql}
+            tabTitle={activeTab.title}
+          />
           <div className="editor-footer">
             <span>
               {activeConnection
@@ -526,6 +594,14 @@ export function App() {
         onDeleteConnection={handleDeleteConnection}
         onSelectConnection={handleSelectConnection}
         onTestConnection={testConnection}
+      />
+
+      <SaveQueryDialog
+        defaultName={activeTab.title}
+        isOpen={saveDialogOpen}
+        onClose={() => setSaveDialogOpen(false)}
+        onSave={handleSaveQuery}
+        sql={activeTab.sql}
       />
     </div>
   );

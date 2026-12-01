@@ -7,6 +7,7 @@ import { App } from './App';
 import { executionReducer } from './store/executionSlice';
 import { explorerReducer } from './store/explorerSlice';
 import { preferencesReducer } from './store/preferencesSlice';
+import { savedQueriesReducer } from './store/savedQueriesSlice';
 import { tabsReducer } from './store/tabsSlice';
 
 vi.mock('@monaco-editor/react', () => ({
@@ -25,6 +26,7 @@ function renderApp() {
       execution: executionReducer,
       explorer: explorerReducer,
       preferences: preferencesReducer,
+      savedQueries: savedQueriesReducer,
       tabs: tabsReducer,
     },
   });
@@ -250,5 +252,96 @@ describe('App integration', () => {
       name: 'Monaco SQL editor',
     }) as HTMLTextAreaElement;
     expect(editor.value).toBe('select * from dbo.Recuperada;');
+  });
+
+  it('Ctrl+S abre modal, salva em saved_query, atualiza lista lateral e abre em nova aba ao clicar', async () => {
+    const stored: Array<{
+      createdAt: string;
+      description: string | null;
+      folder: string | null;
+      id: string;
+      name: string;
+      sql: string;
+      updatedAt: string;
+      versionCount: number;
+    }> = [];
+
+    const invoke = vi.fn(async (command: string, payload?: unknown) => {
+      if (command === 'ping') return 'pong';
+      if (command === 'list_connections') return [];
+      if (command === 'load_app_state') return { activeTabId: null, tabs: [] };
+      if (command === 'list_saved_queries') return [...stored];
+      if (command === 'save_query') {
+        const { payload: input } = payload as {
+          payload: { description: string | null; folder: string | null; name: string; sql: string };
+        };
+        const created = {
+          createdAt: '2026-11-26T00:40:00.000Z',
+          description: input.description,
+          folder: input.folder,
+          id: 'sq-ui-1',
+          name: input.name,
+          sql: input.sql,
+          updatedAt: '2026-11-26T00:40:00.000Z',
+          versionCount: 1,
+        };
+        stored.push(created);
+        return created;
+      }
+      return undefined;
+    });
+
+    window.__TAURI__ = {
+      core: {
+        invoke: invoke as unknown as <T>(command: string, payload?: unknown) => Promise<T>,
+      },
+    };
+
+    renderApp();
+
+    // Edita SQL na aba atual
+    const editor = screen.getByRole('textbox', {
+      name: 'Monaco SQL editor',
+    }) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: 'select top 50 * from dbo.Pedidos;' } });
+
+    // Pressiona Ctrl+S -> abre modal de salvar query
+    fireEvent.keyDown(window, { ctrlKey: true, key: 's' });
+    const dialog = screen.getByTestId('save-query-dialog');
+    expect(dialog).not.toBeNull();
+
+    // Preenche nome e pasta e salva
+    fireEvent.change(screen.getByLabelText('Nome da query'), {
+      target: { value: 'Pedidos Recentes' },
+    });
+    fireEvent.change(screen.getByLabelText('Pasta (opcional)'), {
+      target: { value: 'Comercial' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Salvar query' }));
+
+    // Comando Tauri save_query foi chamado e lista lateral atualizou
+    expect(await screen.findByText('Pedidos Recentes')).not.toBeNull();
+    expect(invoke).toHaveBeenCalledWith('save_query', {
+      payload: {
+        description: null,
+        folder: 'Comercial',
+        id: null,
+        name: 'Pedidos Recentes',
+        sql: 'select top 50 * from dbo.Pedidos;',
+      },
+    });
+
+    // Abre nova aba vazia para diferenciar e clica na query salva na lista lateral
+    fireEvent.click(screen.getByRole('button', { name: 'Nova query' }));
+    expect(
+      (screen.getByRole('textbox', { name: 'Monaco SQL editor' }) as HTMLTextAreaElement).value,
+    ).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Pedidos Recentes/ }));
+
+    expect(screen.getByRole('tab', { name: /Pedidos Recentes/ })).not.toBeNull();
+    expect(
+      (screen.getByRole('textbox', { name: 'Monaco SQL editor' }) as HTMLTextAreaElement).value,
+    ).toBe('select top 50 * from dbo.Pedidos;');
   });
 });

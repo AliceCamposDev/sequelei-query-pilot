@@ -11,6 +11,7 @@
     "./formatter": "./formatter.ts",
     "./highlighter": "./highlighter.ts",
     "./nolock-injector": "./nolock-injector.ts",
+    "./risk-classifier": "./risk-classifier.ts",
     "./sql-pipeline": "./sql-pipeline.ts"
   },
   "scripts": {
