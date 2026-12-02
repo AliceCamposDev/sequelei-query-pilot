@@ -12,7 +12,8 @@
     "ci": "corepack pnpm typecheck && corepack pnpm lint && corepack pnpm lint:styles && corepack pnpm format:check && corepack pnpm test:all && corepack pnpm test:rust && corepack pnpm build",
     "dev:desktop": "corepack pnpm --filter @sequelei/desktop dev",
     "test": "corepack pnpm --filter @sequelei/core test",
-    "test:all": "corepack pnpm --recursive --if-present test",
+    "test:all": "corepack pnpm --filter @sequelei/core --filter @sequelei/ui --filter @sequelei/agent-proxy test",
+    "test:e2e": "corepack pnpm --filter @sequelei/e2e test",
     "test:coverage": "corepack pnpm --filter @sequelei/core test:coverage",
     "test:rust": "cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml",
     "typecheck": "tsc --noEmit"
