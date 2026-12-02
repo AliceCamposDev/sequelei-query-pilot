@@ -71,6 +71,9 @@ describe('tabsSync (persistência de abas e recuperação)', () => {
       invoker as unknown as ReturnType<typeof vi.fn>
     ).mock.calls.filter((call) => call[0] === 'save_app_state').length;
     expect(saveCallsAfterHydrate).toBe(saveCallsBeforeHydrate);
+
+    // No ambiente Tauri (com invoker), não duplica conteúdo SQL no localStorage
+    expect(localStorage.getItem('sequelei_app_state')).toBeNull();
   });
 
   it('inicia vazio sem quebrar se o estado armazenado estiver corrompido', async () => {

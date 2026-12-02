@@ -11,11 +11,29 @@ function bytesToHex(bytes: number[]): string {
   return `0x${bytes.map((b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-function escapeCsvCell(value: string): string {
-  if (/[",\r\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+const FORMULA_INJECTION_PREFIX = /^[=+\-@\t\r]/;
+const PURE_NUMERIC_LITERAL = /^[+-]?\d+(?:\.\d+)?$/;
+
+function neutralizeCsvFormula(value: string, isNumericCell: boolean): string {
+  if (isNumericCell || value.length === 0) {
+    return value;
+  }
+  if (FORMULA_INJECTION_PREFIX.test(value) && !PURE_NUMERIC_LITERAL.test(value)) {
+    return `'${value}`;
   }
   return value;
+}
+
+function escapeCsvCell(value: string, isNumericCell = false): string {
+  const safeValue = neutralizeCsvFormula(value, isNumericCell);
+  if (/[",\r\n]/.test(safeValue)) {
+    return `"${safeValue.replace(/"/g, '""')}"`;
+  }
+  return safeValue;
+}
+
+function isNumericSqlCell(cell: SqlValueDto | undefined): boolean {
+  return cell?.type === 'Int' || cell?.type === 'Float' || cell?.type === 'Decimal';
 }
 
 function formatSqlValueForCsv(cell: SqlValueDto | undefined): string {
@@ -52,9 +70,13 @@ function formatSqlValueForJson(cell: SqlValueDto | undefined): boolean | number 
  * Serializa resultado tabular em CSV com BOM UTF-8 (`\uFEFF`) compatível com Excel.
  */
 export function exportToCsv(columns: readonly string[], rows: readonly SqlValueDto[][]): string {
-  const header = columns.map(escapeCsvCell).join(',');
+  const header = columns.map((col) => escapeCsvCell(col, false)).join(',');
   const lines = rows.map((row) =>
-    columns.map((_, index) => escapeCsvCell(formatSqlValueForCsv(row[index]))).join(','),
+    columns
+      .map((_, index) =>
+        escapeCsvCell(formatSqlValueForCsv(row[index]), isNumericSqlCell(row[index])),
+      )
+      .join(','),
   );
 
   return `${UTF8_BOM}${[header, ...lines].join('\r\n')}\r\n`;

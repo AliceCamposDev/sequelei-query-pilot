@@ -1,5 +1,6 @@
 import { configureStore } from '@reduxjs/toolkit';
 
+import { chatReducer } from './chatSlice';
 import { executionReducer } from './executionSlice';
 import { explorerReducer } from './explorerSlice';
 import { preferencesReducer } from './preferencesSlice';
@@ -10,6 +11,7 @@ import { createTabsSync } from './tabsSync';
 
 export const store = configureStore({
   reducer: {
+    chat: chatReducer,
     execution: executionReducer,
     explorer: explorerReducer,
     preferences: preferencesReducer,

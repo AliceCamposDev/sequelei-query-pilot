@@ -97,4 +97,25 @@ describe('serviço de exportação (CSV, JSON e logs)', () => {
     });
     expect(saved).toBe('C:/exports/query_20261125-143005.csv');
   });
+
+  it('neutraliza CSV Formula Injection em células de texto mantendo números negativos intactos', () => {
+    const csv = exportToCsv(
+      ['Formula', 'NegNum', 'NegExpr', 'Plus', 'At', 'Tab', 'PlainNum'],
+      [
+        [
+          { type: 'Text', value: '=CMD("calc")' },
+          { type: 'Int', value: -42 },
+          { type: 'Text', value: '-1+1' },
+          { type: 'Text', value: '+SUM(A1:A2)' },
+          { type: 'Text', value: '@SUM(1,2)' },
+          { type: 'Text', value: '\t=1+1' },
+          { type: 'Text', value: '-15.5' },
+        ],
+      ],
+    );
+
+    expect(csv).toContain(
+      '"\'=CMD(""calc"")",-42,\'-1+1,\'+SUM(A1:A2),"\'@SUM(1,2)",\'\t=1+1,-15.5\r\n',
+    );
+  });
 });

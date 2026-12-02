@@ -138,6 +138,15 @@ export function ResultsPanel({ connectionId, invoke, sql, tabTitle = 'query' }: 
         </button>
 
         <div className="execution-tabs-meta">
+          {execution.result?.truncated && (
+            <span
+              className="execution-badge execution-badge-warning"
+              data-testid="truncated-result-warning"
+              role="status"
+            >
+              Resultado truncado ({rowCount} linhas exibidas)
+            </span>
+          )}
           {execution.nolockApplied && (
             <span className="execution-badge" data-testid="nolock-badge">
               NOLOCK aplicado

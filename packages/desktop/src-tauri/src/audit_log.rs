@@ -93,6 +93,80 @@ pub fn init_audit_log_schema(db: &Connection) -> Result<(), AuditLogError> {
     Ok(())
 }
 
+/// Redige literais sensíveis de senha/segredo em comandos SQL antes de persistir em logs de auditoria.
+pub fn redact_sql_secrets(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = sql.as_bytes();
+    let mut result = String::with_capacity(sql.len());
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let rest_lower = &lower[cursor..];
+        let matched_kw = if rest_lower.starts_with("password") {
+            Some("password")
+        } else if rest_lower.starts_with("secret") {
+            Some("secret")
+        } else {
+            None
+        };
+
+        if let Some(kw) = matched_kw {
+            let prev_is_ident = cursor > 0
+                && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_');
+            let kw_end = cursor + kw.len();
+            let next_is_ident = kw_end < bytes.len()
+                && (bytes[kw_end].is_ascii_alphanumeric() || bytes[kw_end] == b'_');
+
+            if !prev_is_ident && !next_is_ident {
+                let mut probe = kw_end;
+                while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+                    probe += 1;
+                }
+                if probe < bytes.len() && bytes[probe] == b'=' {
+                    probe += 1;
+                    while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+                        probe += 1;
+                    }
+                    // Opcional prefixo Unicode `N'...'`
+                    let prefix_start = probe;
+                    if probe < bytes.len()
+                        && (bytes[probe] == b'N' || bytes[probe] == b'n')
+                        && probe + 1 < bytes.len()
+                        && bytes[probe + 1] == b'\''
+                    {
+                        probe += 1;
+                    }
+                    if probe < bytes.len() && bytes[probe] == b'\'' {
+                        // Avança até fechar a string SQL (tratando `''`)
+                        let mut end = probe + 1;
+                        while end < bytes.len() {
+                            if bytes[end] == b'\'' {
+                                if end + 1 < bytes.len() && bytes[end + 1] == b'\'' {
+                                    end += 2;
+                                    continue;
+                                }
+                                end += 1;
+                                break;
+                            }
+                            end += 1;
+                        }
+                        result.push_str(&sql[cursor..prefix_start]);
+                        result.push_str("'[REDACTED]'");
+                        cursor = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = sql[cursor..].chars().next().unwrap();
+        result.push(ch);
+        cursor += ch.len_utf8();
+    }
+
+    result
+}
+
 /// Registra uma execução na tabela append-only `execution_log` do SQLite.
 pub fn log_execution(
     db: &Connection,
@@ -101,6 +175,7 @@ pub fn log_execution(
     init_audit_log_schema(db)?;
     let created_at = format_utc_iso8601(SystemTime::now());
     let status = entry.status.as_str().to_string();
+    let redacted_query = redact_sql_secrets(&entry.query_text);
     let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
     let rows_i64 = entry
         .rows_affected
@@ -119,7 +194,7 @@ pub fn log_execution(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             entry.correlation_id,
-            entry.query_text,
+            redacted_query,
             entry.database,
             status,
             duration_i64,
@@ -134,7 +209,7 @@ pub fn log_execution(
     Ok(AuditLogEntry {
         id,
         correlation_id: entry.correlation_id.clone(),
-        query_text: entry.query_text.clone(),
+        query_text: redacted_query,
         database: entry.database.clone(),
         status,
         duration_ms: entry.duration_ms,

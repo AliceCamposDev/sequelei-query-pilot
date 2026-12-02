@@ -244,8 +244,9 @@ order by d.name";
         connection_id: &str,
         db_name: &str,
     ) -> Result<DatabaseInfo, MetadataError> {
-        let quoted_db = quote_identifier(db_name)?;
-        let clean_name = db_name.trim().to_string();
+        let valid_name = validate_database_name_for_create(db_name)?;
+        let quoted_db = quote_identifier(valid_name)?;
+        let clean_name = valid_name.to_string();
         let sql = format!("create database {quoted_db}");
 
         execute_query(executor, &sql, Some(Duration::from_secs(30)), None).await?;
@@ -554,6 +555,36 @@ pub fn escape_sql_literal(identifier: &str) -> Result<String, MetadataError> {
     let valid = validate_identifier_raw(identifier)?;
     let escaped = valid.replace('\'', "''");
     Ok(format!("N'{escaped}'"))
+}
+
+/// Validação estrita por allowlist para criação de banco de dados (`CREATE DATABASE`).
+pub fn validate_database_name_for_create(db_name: &str) -> Result<&str, MetadataError> {
+    let valid = validate_identifier_raw(db_name)?;
+    let mut chars = valid.chars();
+    let first = chars.next().ok_or_else(|| {
+        MetadataError::InvalidIdentifier("nome do banco não pode estar vazio".to_string())
+    })?;
+
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return Err(MetadataError::InvalidIdentifier(
+            "nome do banco deve começar com letra ASCII ou '_'".to_string(),
+        ));
+    }
+
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(MetadataError::InvalidIdentifier(
+            "nome do banco permite apenas letras ASCII, dígitos, '_' e '-'".to_string(),
+        ));
+    }
+
+    let lower = valid.to_ascii_lowercase();
+    if matches!(lower.as_str(), "master" | "model" | "msdb" | "tempdb") {
+        return Err(MetadataError::InvalidIdentifier(
+            "nomes de bancos de sistema do SQL Server não são permitidos".to_string(),
+        ));
+    }
+
+    Ok(valid)
 }
 
 fn validate_identifier_raw(identifier: &str) -> Result<&str, MetadataError> {

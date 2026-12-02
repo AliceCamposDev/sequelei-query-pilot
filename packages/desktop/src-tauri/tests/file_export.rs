@@ -34,7 +34,7 @@ fn save_file_preserves_utf8_bom_for_csv_and_types_for_json() {
 }
 
 #[test]
-fn resolve_export_path_rejects_empty_and_traversal() {
+fn resolve_export_path_rejects_empty_traversal_and_absolute_paths() {
     let base = unique_temp_dir("export-bad");
 
     let empty_err = resolve_export_path(&base, "   ").expect_err("deve rejeitar caminho vazio");
@@ -43,4 +43,16 @@ fn resolve_export_path_rejects_empty_and_traversal() {
     let traversal_err = resolve_export_path(&base, "../fora.csv")
         .expect_err("deve rejeitar path traversal relativo");
     assert!(matches!(traversal_err, FileExportError::InvalidPath(_)));
+
+    let win_abs = resolve_export_path(&base, r"C:\Windows\Temp\evil.csv")
+        .expect_err("deve rejeitar caminho absoluto Windows");
+    assert!(matches!(win_abs, FileExportError::InvalidPath(_)));
+
+    let unix_abs = resolve_export_path(&base, "/etc/passwd")
+        .expect_err("deve rejeitar caminho absoluto POSIX");
+    assert!(matches!(unix_abs, FileExportError::InvalidPath(_)));
+
+    let nested = resolve_export_path(&base, "sub/dir.csv")
+        .expect_err("deve rejeitar subdiretórios em save_file");
+    assert!(matches!(nested, FileExportError::InvalidPath(_)));
 }

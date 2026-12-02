@@ -306,7 +306,7 @@ describe('RunButton', () => {
     });
 
     expect(invoker).toHaveBeenCalledWith('execute_query', {
-      options: expect.objectContaining({ connectionId: 'conn-prod' }),
+      options: expect.objectContaining({ confirmed: true, connectionId: 'conn-prod' }),
       sql: 'update dbo.Clientes set Ativo = 0 where ClienteID = 10',
     });
   });

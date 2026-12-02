@@ -142,4 +142,90 @@ describe('classifyRisk (30+ casos)', () => {
       expect(() => classifyRisk('')).toThrowError(SequeleiError);
     });
   });
+
+  describe('segurança contra bypass em batches, CTEs, SELECT INTO, EXECUTE e IF/BEGIN', () => {
+    it('mantém leitura segura com count e nolock como risco none', () => {
+      const risk = classifyRisk(
+        'select count(1) as total_clientes\nfrom dbo.Clientes with (nolock);',
+      );
+      expect(risk.commandKind).toBe('read');
+      expect(risk.level).toBe('none');
+      expect(risk.requiresConfirmation).toBe(false);
+    });
+
+    it('detecta comando destrutivo escondido após SELECT seguro no mesmo batch', () => {
+      const dropBatch = classifyRisk(
+        'select * from dbo.Clientes with (nolock); drop table dbo.Clientes',
+      );
+      expect(dropBatch.commandKind).toBe('ddl');
+      expect(dropBatch.level).toBe('high');
+      expect(dropBatch.confirmationMode).toBe('object_name');
+      expect(dropBatch.targetObject).toBe('dbo.Clientes');
+
+      const deleteNoSemi = classifyRisk(
+        'select * from dbo.Clientes with (nolock)\ndelete from dbo.Clientes',
+      );
+      expect(deleteNoSemi.commandKind).toBe('write');
+      expect(deleteNoSemi.level).toBe('high');
+      expect(deleteNoSemi.confirmationMode).toBe('keyword');
+    });
+
+    it('detecta escrita após CTE (WITH ... DELETE/UPDATE/INSERT/MERGE)', () => {
+      const cteDelete = classifyRisk(
+        'WITH cte AS (SELECT * FROM dbo.Clientes WHERE Id = 1) DELETE FROM cte',
+      );
+      expect(cteDelete.commandKind).toBe('write');
+      expect(cteDelete.level).toBe('high');
+      expect(cteDelete.confirmationMode).toBe('keyword');
+
+      const cteUpdate = classifyRisk(
+        'WITH cte AS (SELECT * FROM dbo.Clientes) UPDATE cte SET Ativo = 0 WHERE Id = 5',
+      );
+      expect(cteUpdate.commandKind).toBe('write');
+      expect(cteUpdate.level).toBe('medium');
+      expect(cteUpdate.confirmationMode).toBe('simple');
+    });
+
+    it('classifica SELECT ... INTO como escrita de risco médio e EXECUTE como DDL médio', () => {
+      const selectInto = classifyRisk(
+        'SELECT * INTO dbo.BackupClientes FROM dbo.Clientes WITH (NOLOCK)',
+      );
+      expect(selectInto.commandKind).toBe('write');
+      expect(selectInto.level).toBe('medium');
+      expect(selectInto.requiresConfirmation).toBe(true);
+      expect(selectInto.targetObject).toBe('dbo.BackupClientes');
+
+      const executeRisk = classifyRisk('EXECUTE dbo.sp_FecharMes');
+      expect(executeRisk.commandKind).toBe('ddl');
+      expect(executeRisk.level).toBe('medium');
+      expect(executeRisk.confirmationMode).toBe('simple');
+      expect(executeRisk.targetObject).toBe('dbo.sp_FecharMes');
+    });
+
+    it('detecta risco dentro de blocos IF, BEGIN ... END e após DECLARE', () => {
+      const ifBegin = classifyRisk('IF (1 = 1) BEGIN SELECT 1; TRUNCATE TABLE dbo.Logs; END');
+      expect(ifBegin.commandKind).toBe('write');
+      expect(ifBegin.level).toBe('high');
+      expect(ifBegin.confirmationMode).toBe('keyword');
+      expect(ifBegin.targetObject).toBe('dbo.Logs');
+
+      const declared = classifyRisk(
+        'DECLARE @id int = 10; DELETE FROM dbo.Clientes WHERE Id = @id;',
+      );
+      expect(declared.commandKind).toBe('write');
+      expect(declared.level).toBe('medium');
+
+      const tieBreakDropOverDelete = classifyRisk(
+        'DELETE FROM dbo.Clientes; DROP TABLE dbo.Clientes;',
+      );
+      expect(tieBreakDropOverDelete.commandKind).toBe('ddl');
+      expect(tieBreakDropOverDelete.confirmationMode).toBe('object_name');
+
+      const tieBreakExecOverUpdate = classifyRisk(
+        'UPDATE dbo.Clientes SET Ativo = 0 WHERE Id = 1; EXEC dbo.sp_Atualizar;',
+      );
+      expect(tieBreakExecOverUpdate.commandKind).toBe('ddl');
+      expect(tieBreakExecOverUpdate.level).toBe('medium');
+    });
+  });
 });

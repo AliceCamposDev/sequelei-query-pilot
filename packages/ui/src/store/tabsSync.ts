@@ -89,6 +89,10 @@ export function parsePersistedAppState(raw: unknown): PersistedAppState {
   return { activeTabId, tabs };
 }
 
+function isTauriEnvironment(invoke: AppStateInvoker): boolean {
+  return invoke !== defaultAppStateInvoker || Boolean(window.__TAURI__?.core?.invoke);
+}
+
 export async function saveAppState(
   tabsState: TabsState,
   invoke: AppStateInvoker = defaultAppStateInvoker,
@@ -98,26 +102,37 @@ export async function saveAppState(
     tabs: tabsState.tabs,
   };
 
+  // Dentro do Tauri, o SQLite já persiste as abas — evita duplicar SQLs sensíveis no localStorage.
+  if (isTauriEnvironment(invoke)) {
+    try {
+      localStorage.removeItem(LOCAL_APP_STATE_KEY);
+    } catch {
+      // Ignora storage indisponível
+    }
+    await invoke('save_app_state', { state: payload }).catch(() => undefined);
+    return;
+  }
+
   try {
     localStorage.setItem(LOCAL_APP_STATE_KEY, JSON.stringify(payload));
   } catch {
     // Ignora quota/storage indisponível em ambientes restritos
   }
-
-  await invoke('save_app_state', { state: payload }).catch(() => undefined);
 }
 
 export async function loadAppState(
   invoke: AppStateInvoker = defaultAppStateInvoker,
 ): Promise<PersistedAppState> {
-  try {
-    const fromTauri = await invoke('load_app_state');
-    const parsed = parsePersistedAppState(fromTauri);
-    if (parsed.tabs.length > 0) {
-      return parsed;
+  if (isTauriEnvironment(invoke)) {
+    try {
+      const fromTauri = await invoke('load_app_state');
+      const parsed = parsePersistedAppState(fromTauri);
+      if (parsed.tabs.length > 0) {
+        return parsed;
+      }
+    } catch {
+      // Em caso de falha/corrupção no backend, tenta fallback ou inicia vazio sem quebrar
     }
-  } catch {
-    // Em caso de falha/corrupção no backend, tenta fallback ou inicia vazio sem quebrar
   }
 
   try {

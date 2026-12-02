@@ -40,6 +40,7 @@ export const KEYWORDS = new Set([
   'end',
   'except',
   'exec',
+  'execute',
   'exists',
   'fetch',
   'from',
@@ -142,7 +143,7 @@ export const TYPES = new Set([
 ]);
 
 const TOKEN_PATTERN =
-  /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|-?\d+(?:\.\d+)?|<>|<=|>=|!=|[=<>+\-*/%]|[(),.;]|\[[^\]]+\]|[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*/gy;
+  /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|-?\d+(?:\.\d+)?|<>|<=|>=|!=|[=<>+\-*/%]|[(),.;]|\[[^\]]+\]|(?:@@?|##?)[A-Za-z_][\w$]*|[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*/gy;
 
 /** Tokeniza SQL sem interpretar palavras dentro de strings ou comentários. */
 export function tokenize(sql: string): Token[] {

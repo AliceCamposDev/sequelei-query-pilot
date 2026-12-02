@@ -116,6 +116,13 @@ const executionSlice = createSlice({
         'success',
         `Consulta concluída em ${action.payload.durationMs}ms (${action.payload.rows.length} linha(s), ${action.payload.rowsAffected} afetada(s)).`,
       );
+      if (action.payload.truncated) {
+        appendMessage(
+          state.messages,
+          'warning',
+          `Resultado truncado no limite máximo de ${action.payload.maxRows ?? action.payload.rows.length} linha(s) para proteger a memória e o banco.`,
+        );
+      }
     },
     failExecution(state, action: PayloadAction<{ error: string; executionId: string }>) {
       if (state.status !== 'running' || state.activeExecutionId !== action.payload.executionId) {

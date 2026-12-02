@@ -135,3 +135,32 @@ fn rotating_audit_logger_creates_new_file_when_size_limit_is_reached_and_writes_
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn log_execution_redacts_password_and_secret_literals_before_persisting() {
+    let db = Connection::open_in_memory().expect("SQLite em memória");
+    init_audit_log_schema(&db).expect("schema de auditoria");
+
+    let saved = log_execution(
+        &db,
+        &NewAuditLogEntry {
+            correlation_id: "exec-secret-1".to_string(),
+            query_text: "CREATE LOGIN app_user WITH PASSWORD = N'Super''Secret#99', CHECK_POLICY = ON; CREATE CREDENTIAL c WITH SECRET = 'Tok123';"
+                .to_string(),
+            database: Some("master".to_string()),
+            status: AuditStatus::Success,
+            duration_ms: 10,
+            rows_affected: Some(0),
+            error_message: None,
+        },
+    )
+    .expect("deve persistir log redigido");
+
+    assert!(!saved.query_text.contains("Super''Secret#99"));
+    assert!(!saved.query_text.contains("Tok123"));
+    assert!(saved.query_text.contains("PASSWORD = '[REDACTED]'"));
+    assert!(saved.query_text.contains("SECRET = '[REDACTED]'"));
+
+    let logs = query_execution_logs(&db, 5).unwrap();
+    assert!(!logs[0].query_text.contains("Super''Secret#99"));
+}

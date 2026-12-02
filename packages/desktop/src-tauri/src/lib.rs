@@ -3,6 +3,7 @@ use std::fs;
 use rusqlite::Connection;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+mod agent_chat;
 mod app_state;
 mod audit_log;
 mod connections;
@@ -14,6 +15,12 @@ mod query_execution;
 mod saved_queries;
 mod sql_connection;
 
+pub use agent_chat::{
+    parse_http_host_port, send_agent_message_with_transport, validate_bearer_token_header,
+    AgentChatError, AgentChatMessage, AgentStreamChunk, AgentTransport, HttpAgentProxyTransport,
+    RawSseChunk, SendAgentMessagePayload, SendAgentMessageResponse, DEFAULT_AGENT_MAX_RETRIES,
+    DEFAULT_AGENT_PROXY_URL, DEFAULT_AGENT_TIMEOUT_MS,
+};
 pub use app_state::{
     init_app_state_schema, load_app_state_from_db, load_app_state_from_path,
     save_app_state_to_db, save_app_state_to_path, AppStateError, PersistedAppState,
@@ -21,12 +28,13 @@ pub use app_state::{
 };
 pub use audit_log::{
     format_utc_iso8601, init_audit_log_schema, list_execution_logs as query_execution_logs,
-    log_execution, AuditLogEntry, AuditLogError, AuditStatus, LogRotationConfig, NewAuditLogEntry,
-    RotatingAuditLogger, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_RETENTION_DAYS,
+    log_execution, redact_sql_secrets, AuditLogEntry, AuditLogError, AuditStatus,
+    LogRotationConfig, NewAuditLogEntry, RotatingAuditLogger, DEFAULT_LOG_MAX_BYTES,
+    DEFAULT_LOG_RETENTION_DAYS,
 };
 pub use execution_plan::{
-    get_execution_plan_with_executor, parse_showplan_xml, ExecutionPlan, ExecutionPlanError,
-    PlanOperator, EXPENSIVE_OPERATOR_THRESHOLD_PERCENT,
+    get_execution_plan_with_executor, parse_showplan_xml, validate_showplan_sql, ExecutionPlan,
+    ExecutionPlanError, PlanOperator, EXPENSIVE_OPERATOR_THRESHOLD_PERCENT,
 };
 pub use file_export::{resolve_export_path, save_file_to_disk, FileExportError};
 
@@ -40,12 +48,14 @@ pub use credential_store::{
     SecretString, UnavailableCredentialBackend, DEFAULT_SERVICE_NAME,
 };
 pub use metadata::{
-    escape_sql_literal, quote_identifier, ColumnInfo, DatabaseInfo, ForeignKeyInfo, MetadataError,
-    MetadataService, ProcedureInfo, TableInfo, ViewInfo, DEFAULT_METADATA_CACHE_TTL,
+    escape_sql_literal, quote_identifier, validate_database_name_for_create, ColumnInfo,
+    DatabaseInfo, ForeignKeyInfo, MetadataError, MetadataService, ProcedureInfo, TableInfo,
+    ViewInfo, DEFAULT_METADATA_CACHE_TTL,
 };
 pub use query_execution::{
-    stream_result_chunks, ExecuteQueryOptions, ExecuteQueryResponse, ExecutionRegistry,
-    ResultChunk, DEFAULT_QUERY_TIMEOUT_MS, DEFAULT_RESULT_CHUNK_SIZE,
+    is_strictly_read_only_sql, stream_result_chunks, validate_sql_execution_policy,
+    ExecuteQueryOptions, ExecuteQueryResponse, ExecutionRegistry, ResultChunk,
+    DEFAULT_QUERY_TIMEOUT_MS, DEFAULT_RESULT_CHUNK_SIZE,
 };
 pub use saved_queries::{
     delete_saved_query, init_saved_queries_schema, list_saved_queries, list_saved_query_versions,
@@ -54,8 +64,9 @@ pub use saved_queries::{
 };
 pub use sql_connection::{
     connect_sql_server, connect_with_options, create_sql_server_pool, execute_query,
-    query_scalar_int, AuthMethod, ConnectionOptions, MockSqlExecutor, QueryResult,
-    SqlConnectionError, SqlExecutor, SqlServerClient, SqlServerPool, SqlValue,
+    execute_query_with_limit, query_scalar_int, AuthMethod, ConnectionOptions, MockSqlExecutor,
+    QueryResult, SqlConnectionError, SqlExecutor, SqlServerClient, SqlServerPool, SqlValue,
+    DEFAULT_MAX_RESULT_ROWS, MAX_ALLOWED_RESULT_ROWS,
 };
 
 pub fn ping() -> &'static str {
@@ -163,10 +174,18 @@ async fn get_databases(
 async fn create_database(
     connection_id: String,
     name: String,
+    confirmed: Option<bool>,
     app: AppHandle,
     metadata: State<'_, MetadataService>,
 ) -> Result<DatabaseInfo, String> {
-    let options = resolve_options_for_app(&app, &connection_id)?;
+    let (summary, options) = resolve_summary_and_options_for_app(&app, &connection_id)?;
+    if summary.environment == ConnectionEnvironment::Production && !confirmed.unwrap_or(false) {
+        return Err(
+            "Conexão de produção exige confirmação explícita (confirmed=true) para criar banco de dados."
+                .to_string(),
+        );
+    }
+
     let mut client = connect_with_options(&options)
         .await
         .map_err(|error| error.to_string())?;
@@ -306,8 +325,12 @@ async fn execute_query_command(
 ) -> Result<ExecuteQueryResponse, String> {
     let opts = options.unwrap_or_default();
     let requested_exec_id = opts.execution_id.clone();
-    let connection_options = resolve_execution_options_for_app(&app, opts.connection_id.as_deref())?;
+    let (summary, connection_options) =
+        resolve_execution_summary_and_options_for_app(&app, opts.connection_id.as_deref())?;
     let database_name = connection_options.database.clone();
+
+    validate_sql_execution_policy(&sql, &summary.environment, opts.read_only, opts.confirmed)
+        .map_err(|error| error.to_string())?;
 
     let mut client = connect_with_options(&connection_options)
         .await
@@ -315,7 +338,7 @@ async fn execute_query_command(
 
     let started = std::time::Instant::now();
     let exec_result = registry
-        .execute_with_registry(&mut client, &sql, opts)
+        .execute_with_policy(&mut client, &sql, opts, &summary.environment)
         .await;
 
     match exec_result {
@@ -432,6 +455,27 @@ fn list_saved_query_versions_command(
     list_saved_query_versions(&db, &id).map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn send_agent_message(
+    payload: SendAgentMessagePayload,
+    app: AppHandle,
+) -> Result<SendAgentMessageResponse, String> {
+    let transport = HttpAgentProxyTransport::default();
+    let app_handle = app.clone();
+
+    send_agent_message_with_transport(
+        &transport,
+        &payload,
+        DEFAULT_AGENT_MAX_RETRIES,
+        std::time::Duration::from_millis(200),
+        move |chunk| {
+            let _ = app_handle.emit("agent-chat-chunk", &chunk);
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 fn record_audit_log(app: &AppHandle, entry: NewAuditLogEntry) {
     if let Ok(db) = open_app_database(app) {
         if let Ok(saved) = log_execution(&db, &entry) {
@@ -454,10 +498,10 @@ fn cancel_query(
     }
 }
 
-fn resolve_execution_options_for_app(
+fn resolve_execution_summary_and_options_for_app(
     app: &AppHandle,
     requested_id: Option<&str>,
-) -> Result<ConnectionOptions, String> {
+) -> Result<(ConnectionSummary, ConnectionOptions), String> {
     let db = open_app_database(app)?;
     let manager = ConnectionManager::system();
 
@@ -476,15 +520,31 @@ fn resolve_execution_options_for_app(
     };
 
     manager
-        .resolve_connection_options(&db, &target_id)
+        .resolve_connection_with_summary(&db, &target_id)
+        .map_err(|error| error.to_string())
+}
+
+fn resolve_execution_options_for_app(
+    app: &AppHandle,
+    requested_id: Option<&str>,
+) -> Result<ConnectionOptions, String> {
+    let (_, options) = resolve_execution_summary_and_options_for_app(app, requested_id)?;
+    Ok(options)
+}
+
+fn resolve_summary_and_options_for_app(
+    app: &AppHandle,
+    id: &str,
+) -> Result<(ConnectionSummary, ConnectionOptions), String> {
+    let db = open_app_database(app)?;
+    ConnectionManager::system()
+        .resolve_connection_with_summary(&db, id)
         .map_err(|error| error.to_string())
 }
 
 fn resolve_options_for_app(app: &AppHandle, id: &str) -> Result<ConnectionOptions, String> {
-    let db = open_app_database(app)?;
-    ConnectionManager::system()
-        .resolve_connection_options(&db, id)
-        .map_err(|error| error.to_string())
+    let (_, options) = resolve_summary_and_options_for_app(app, id)?;
+    Ok(options)
 }
 
 #[tauri::command]
@@ -569,6 +629,7 @@ pub fn run() {
             save_file,
             save_preference,
             save_query_command,
+            send_agent_message,
             test_connection
         ])
         .run(tauri::generate_context!())

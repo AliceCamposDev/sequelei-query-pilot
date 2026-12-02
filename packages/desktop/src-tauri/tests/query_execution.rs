@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sequelei_desktop::{
-    connect_sql_server, stream_result_chunks, ExecuteQueryOptions, ExecuteQueryResponse,
+    connect_sql_server, is_strictly_read_only_sql, stream_result_chunks,
+    validate_sql_execution_policy, ConnectionEnvironment, ExecuteQueryOptions, ExecuteQueryResponse,
     ExecutionRegistry, MockSqlExecutor, QueryResult, ResultChunk, SqlConnectionError, SqlValue,
-    DEFAULT_QUERY_TIMEOUT_MS, DEFAULT_RESULT_CHUNK_SIZE,
+    DEFAULT_MAX_RESULT_ROWS, DEFAULT_QUERY_TIMEOUT_MS, DEFAULT_RESULT_CHUNK_SIZE,
 };
 
 #[test]
@@ -40,6 +41,7 @@ async fn executes_query_via_registry_and_cleans_up_active_entry() {
                 SqlValue::Text("Sequelei".to_string()),
             ]],
             rows_affected: 1,
+            truncated: false,
         },
     );
 
@@ -169,6 +171,7 @@ async fn execute_query_preserves_int_string_decimal_date_null_boolean_and_metada
                 SqlValue::Boolean(true),
             ]],
             rows_affected: 1,
+            truncated: false,
         },
     );
 
@@ -237,6 +240,8 @@ fn compact_json_serialization_of_100k_rows_completes_under_2_seconds() {
         rows,
         rows_affected: row_count as u64,
         duration_ms: 150,
+        truncated: false,
+        max_rows: Some(row_count),
     };
 
     let started = Instant::now();
@@ -269,6 +274,7 @@ async fn streams_large_results_in_chunks_of_1000_rows() {
             columns: vec!["Id".to_string(), "Nome".to_string()],
             rows,
             rows_affected: total_rows as u64,
+            truncated: false,
         },
     );
 
@@ -307,6 +313,8 @@ async fn streams_large_results_in_chunks_of_1000_rows() {
         rows: vec![],
         rows_affected: 0,
         duration_ms: 1,
+        truncated: false,
+        max_rows: Some(DEFAULT_MAX_RESULT_ROWS),
     };
     let mut empty_chunks = Vec::new();
     let empty_count = stream_result_chunks(&empty_response, DEFAULT_RESULT_CHUNK_SIZE, |chunk| {
@@ -315,4 +323,103 @@ async fn streams_large_results_in_chunks_of_1000_rows() {
     assert_eq!(empty_count, 1);
     assert!(empty_chunks[0].is_last);
     assert_eq!(empty_chunks[0].rows_in_chunk, 0);
+}
+
+#[tokio::test]
+async fn execute_query_enforces_row_cap_and_sets_truncated_flag() {
+    let rows: Vec<Vec<SqlValue>> = (0..50)
+        .map(|idx| vec![SqlValue::Int(idx)])
+        .collect();
+    let sql = "select Id from dbo.MuitosRegistros with (nolock)";
+    let mut executor = MockSqlExecutor::new().with_response(
+        sql,
+        QueryResult {
+            columns: vec!["Id".to_string()],
+            rows,
+            rows_affected: 50,
+            truncated: false,
+        },
+    );
+
+    let registry = ExecutionRegistry::new();
+    let response = registry
+        .execute_with_registry(
+            &mut executor,
+            sql,
+            ExecuteQueryOptions {
+                max_rows: Some(20),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("execução com max_rows deve suceder");
+
+    assert_eq!(response.rows.len(), 20);
+    assert!(response.truncated, "flag truncated deve ser true ao cortar linhas");
+    assert_eq!(response.max_rows, Some(20));
+}
+
+#[tokio::test]
+async fn backend_policy_blocks_unconfirmed_writes_in_production_and_any_write_in_read_only() {
+    assert!(is_strictly_read_only_sql(
+        "select count(1) as total_clientes from dbo.Clientes with (nolock);"
+    ));
+    assert!(is_strictly_read_only_sql(
+        "WITH cte AS (SELECT Id FROM dbo.Clientes) SELECT * FROM cte;"
+    ));
+
+    for mutating in [
+        "select 1; drop table dbo.Clientes",
+        "WITH cte AS (SELECT * FROM dbo.Clientes) DELETE FROM cte",
+        "SELECT * INTO dbo.Backup FROM dbo.Clientes",
+        "EXECUTE dbo.sp_FecharMes",
+        "IF (1 = 1) BEGIN UPDATE dbo.Clientes SET Ativo = 0 END",
+        "SET SHOWPLAN_XML OFF",
+    ] {
+        assert!(
+            !is_strictly_read_only_sql(mutating),
+            "não deveria classificar como somente leitura: {mutating}"
+        );
+
+        let prod_blocked = validate_sql_execution_policy(
+            mutating,
+            &ConnectionEnvironment::Production,
+            false,
+            false,
+        );
+        assert!(matches!(prod_blocked, Err(SqlConnectionError::PolicyViolation(_))));
+
+        let prod_confirmed = validate_sql_execution_policy(
+            mutating,
+            &ConnectionEnvironment::Production,
+            false,
+            true,
+        );
+        assert!(prod_confirmed.is_ok());
+
+        let readonly_blocked = validate_sql_execution_policy(
+            mutating,
+            &ConnectionEnvironment::Dev,
+            true,
+            true,
+        );
+        assert!(matches!(readonly_blocked, Err(SqlConnectionError::PolicyViolation(_))));
+    }
+
+    // Leitura pura passa em produção mesmo sem confirmed=true e em read_only=true
+    let registry = ExecutionRegistry::new();
+    let mut executor = MockSqlExecutor::new();
+    let ok = registry
+        .execute_with_policy(
+            &mut executor,
+            "select 1",
+            ExecuteQueryOptions {
+                read_only: true,
+                confirmed: false,
+                ..Default::default()
+            },
+            &ConnectionEnvironment::Production,
+        )
+        .await;
+    assert!(ok.is_ok());
 }

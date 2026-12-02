@@ -136,9 +136,10 @@ export async function loadExplorerNodeChildren(
 export function createExplorerDatabase(
   connectionId: string,
   name: string,
+  confirmed?: boolean,
   invoke: MetadataInvoker = defaultMetadataInvoker,
 ) {
-  return createDatabase(connectionId, name, invoke);
+  return createDatabase(connectionId, name, invoke, confirmed);
 }
 
 export function refreshMetadataCache(

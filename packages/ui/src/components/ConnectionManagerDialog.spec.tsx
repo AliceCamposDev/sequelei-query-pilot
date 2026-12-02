@@ -102,7 +102,7 @@ describe('ConnectionManagerDialog', () => {
     expect(onSelectConnection).toHaveBeenCalledWith(SAMPLE_CONNECTION);
   });
 
-  it('cria novo banco de dados na conexão ativa e exibe confirmação', async () => {
+  it('exige confirmação antes de criar banco em dev e CONFIRMAR EM PRODUÇÃO em produção', async () => {
     const onCreateDatabase = vi.fn(async () => undefined);
 
     render(
@@ -126,9 +126,61 @@ describe('ConnectionManagerDialog', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Criar banco' }));
 
+    // Ainda não chamou backend antes de confirmar
+    expect(onCreateDatabase).not.toHaveBeenCalled();
+    expect(screen.getByTestId('confirm-dialog')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar e executar' }));
+
     await waitFor(() => {
-      expect(onCreateDatabase).toHaveBeenCalledWith('conn-local-1', 'SequeleiAnalytics');
+      expect(onCreateDatabase).toHaveBeenCalledWith('conn-local-1', 'SequeleiAnalytics', true);
     });
     expect(screen.getByRole('status').textContent).toContain('SequeleiAnalytics');
+
+    cleanup();
+
+    const prodConnection: ConnectionSummary = {
+      ...SAMPLE_CONNECTION,
+      environment: 'production',
+      id: 'conn-prod-1',
+      name: 'Produção ERP',
+    };
+    const onCreateProdDb = vi.fn(async () => undefined);
+
+    render(
+      <ConnectionManagerDialog
+        activeConnectionId="conn-prod-1"
+        connections={[prodConnection]}
+        error={null}
+        isOpen
+        loading={false}
+        onClose={vi.fn()}
+        onCreateConnection={vi.fn()}
+        onCreateDatabase={onCreateProdDb}
+        onDeleteConnection={vi.fn()}
+        onSelectConnection={vi.fn()}
+        onTestConnection={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByPlaceholderText(/Nome do novo banco/i), {
+      target: { value: 'NovoBancoProd' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Criar banco' }));
+
+    expect(onCreateProdDb).not.toHaveBeenCalled();
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Confirmar e executar',
+    }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    fireEvent.change(screen.getByTestId('confirm-input'), {
+      target: { value: 'CONFIRMAR EM PRODUÇÃO' },
+    });
+    expect(confirmBtn.disabled).toBe(false);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(onCreateProdDb).toHaveBeenCalledWith('conn-prod-1', 'NovoBancoProd', true);
+    });
   });
 });

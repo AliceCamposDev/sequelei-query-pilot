@@ -11,6 +11,9 @@ pub enum ExecutionPlanError {
     #[error("SQL não pode estar vazio para obter o plano de execução")]
     EmptySql,
 
+    #[error("SQL rejeitado para plano de execução estimado: {0}")]
+    UnsafeSql(String),
+
     #[error(transparent)]
     Sql(#[from] SqlConnectionError),
 
@@ -44,15 +47,111 @@ pub struct ExecutionPlan {
     pub index_suggestions: Vec<String>,
 }
 
+/// Valida que o SQL enviado ao plano de execução estimado não contém diretivas `SHOWPLAN*`,
+/// separadores de lote `GO` nem múltiplos comandos separados por `;`.
+pub fn validate_showplan_sql(sql: &str) -> Result<(), ExecutionPlanError> {
+    if sql.trim().is_empty() {
+        return Err(ExecutionPlanError::EmptySql);
+    }
+
+    let stripped = strip_sql_comments_and_strings(sql);
+
+    // Rejeita separador de batch `GO` em linha própria
+    for line in stripped.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("go")
+            || (trimmed.len() > 2
+                && trimmed[..2].eq_ignore_ascii_case("go")
+                && trimmed[2..].trim_start().chars().all(|c| c.is_ascii_digit())
+                && trimmed.as_bytes()[2].is_ascii_whitespace())
+        {
+            return Err(ExecutionPlanError::UnsafeSql(
+                "múltiplos batches (GO) não são permitidos no plano de execução".to_string(),
+            ));
+        }
+    }
+
+    // Rejeita qualquer diretiva SHOWPLAN (ex.: SET SHOWPLAN_XML OFF, SHOWPLAN_ALL, SHOWPLAN_TEXT)
+    let lower = stripped.to_ascii_lowercase();
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if word.starts_with("showplan") {
+            return Err(ExecutionPlanError::UnsafeSql(
+                "diretivas SET SHOWPLAN_* não são permitidas no plano de execução".to_string(),
+            ));
+        }
+    }
+
+    // Rejeita múltiplos comandos separados por `;` (permite apenas `;` final opcional)
+    let non_empty_statements = stripped
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .count();
+    if non_empty_statements > 1 {
+        return Err(ExecutionPlanError::UnsafeSql(
+            "apenas uma instrução SQL por vez é permitida no plano de execução".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn strip_sql_comments_and_strings(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 /// Obtém o plano de execução estimado executando `set showplan_xml on`,
 /// rodando a query e garantindo `set showplan_xml off` ao final.
 pub async fn get_execution_plan_with_executor<E: SqlExecutor>(
     executor: &mut E,
     sql: &str,
 ) -> Result<ExecutionPlan, ExecutionPlanError> {
-    if sql.trim().is_empty() {
-        return Err(ExecutionPlanError::EmptySql);
-    }
+    validate_showplan_sql(sql)?;
 
     executor.execute("set showplan_xml on").await?;
     let plan_query_result = executor.execute(sql).await;

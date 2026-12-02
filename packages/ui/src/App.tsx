@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { ChatPanel } from './components/ChatPanel';
 import { ConnectionManagerDialog } from './components/ConnectionManagerDialog';
 import { SaveQueryDialog } from './components/SaveQueryDialog';
 import { ExecutionOutput } from './editor/ExecutionOutput';
@@ -29,7 +30,45 @@ import { usePreference } from './store/usePreference';
 
 import type { ConnectionSummary } from './services/connections';
 import type { SavedQueryDto, SaveQueryInput } from './services/savedQueries';
+import type { ExplorerNode } from './store/explorerSlice';
 import type { AppDispatch, RootState } from './store/store';
+import type { SchemaContext, SchemaTable } from '@sequelei/core';
+
+function extractSchemaFromExplorerNodes(nodes: readonly ExplorerNode[]): SchemaContext {
+  const tables: SchemaTable[] = [];
+  let databaseName: string | undefined;
+
+  const visit = (items: readonly ExplorerNode[]) => {
+    for (const node of items) {
+      if (node.kind === 'database' && !databaseName && node.database) {
+        databaseName = node.database;
+      }
+      if ((node.kind === 'table' || node.kind === 'view') && node.schema) {
+        const columns = (node.children ?? [])
+          .filter((child) => child.kind === 'column')
+          .map((child) => ({
+            ...(child.isPrimaryKey ? { isPrimaryKey: true } : {}),
+            name: child.label,
+            type: child.dataType ?? 'unknown',
+          }));
+        tables.push({
+          columns,
+          name: node.label,
+          schema: node.schema,
+        });
+      }
+      if (node.children && node.children.length > 0) {
+        visit(node.children);
+      }
+    }
+  };
+
+  visit(nodes);
+  return {
+    ...(databaseName ? { database: databaseName } : {}),
+    tables,
+  };
+}
 
 type TauriInvoke = <T>(command: string, payload?: unknown) => Promise<T>;
 const USER_PREFERENCE_KEY = 'user_preference';
@@ -70,13 +109,12 @@ export function App() {
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
   const [chatMessage, setChatMessage] = useState('');
-  const [chatHistory, setChatHistory] = useState<
-    Array<{ role: 'assistant' | 'user'; text: string }>
-  >([]);
   const dispatch = useDispatch<AppDispatch>();
   const theme = usePreference('theme');
   const execution = useSelector((state: RootState) => state.execution);
+  const explorerNodes = useSelector((state: RootState) => state.explorer.nodes);
   const savedQueries = useSelector((state: RootState) => state.savedQueries.items);
+  const chatSchema = useMemo(() => extractSchemaFromExplorerNodes(explorerNodes), [explorerNodes]);
   const { activeTabId, tabs } = useSelector((state: RootState) => state.tabs);
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0]!;
   const {
@@ -298,17 +336,6 @@ export function App() {
     setChatMessage(prompt);
   };
 
-  const handleSendMessage = () => {
-    if (!chatMessage.trim()) return;
-    const text = chatMessage.trim();
-    setChatHistory((prev) => [
-      ...prev,
-      { role: 'user', text },
-      { role: 'assistant', text: `Contexto recebido para consulta: "${text}".` },
-    ]);
-    setChatMessage('');
-  };
-
   const handleSelectConnection = (connection: ConnectionSummary) => {
     setActiveConnectionId(connection.id);
   };
@@ -321,8 +348,12 @@ export function App() {
     }
   };
 
-  const handleCreateDatabase = async (connectionId: string, dbName: string) => {
-    await createExplorerDatabase(connectionId, dbName);
+  const handleCreateDatabase = async (
+    connectionId: string,
+    dbName: string,
+    confirmed?: boolean,
+  ) => {
+    await createExplorerDatabase(connectionId, dbName, confirmed);
     await loadRealDatabases(connectionId, true);
   };
 
@@ -506,68 +537,20 @@ export function App() {
           onAdjust={adjustWidth}
         />
 
-        <aside className="panel chat-panel" aria-label="Assistente de IA" data-testid="chat-panel">
-          <PanelHeading
-            eyebrow="ASSISTENTE"
-            title="Pergunte à IA"
-            action="Limpar"
-            onAction={() => setChatHistory([])}
-          />
-          <div className="chat-body">
-            {chatHistory.length === 0 ? (
-              <div className="chat-intro">
-                <span className="chat-orb" aria-hidden="true">
-                  ✦
-                </span>
-                <p>Descreva o que você quer consultar. O schema ativo será usado como contexto.</p>
-              </div>
-            ) : (
-              <div className="chat-messages" style={{ display: 'grid', gap: '0.5rem' }}>
-                {chatHistory.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="chat-message"
-                    style={{
-                      borderRadius: '4px',
-                      fontSize: '0.75rem',
-                      lineHeight: '1.4',
-                      padding: '0.4rem 0.6rem',
-                    }}
-                  >
-                    <strong>{item.role === 'user' ? 'Você: ' : 'IA: '}</strong>
-                    <span>{item.text}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-            <div className="chat-suggestions">
-              <button type="button" onClick={() => setChatMessage('Faturamento por cidade')}>
-                Faturamento por cidade
-              </button>
-              <button type="button" onClick={() => setChatMessage('Explique esta query')}>
-                Explique esta query
-              </button>
-            </div>
-          </div>
-          <div className="chat-composer">
-            <textarea
-              aria-label="Mensagem para a IA"
-              placeholder="Pergunte sobre seus dados..."
-              rows={3}
-              value={chatMessage}
-              onChange={(e) => setChatMessage(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSendMessage();
-                }
-              }}
-            />
-            <button type="button" aria-label="Enviar mensagem" onClick={handleSendMessage}>
-              Enviar
-            </button>
-          </div>
-        </aside>
+        <ChatPanel
+          activeSql={activeTab.sql}
+          draftMessage={chatMessage}
+          onClearDraft={() => setChatMessage('')}
+          onInsertSql={(sql) =>
+            dispatch(
+              newTab({
+                sql,
+                title: 'Consulta IA',
+              }),
+            )
+          }
+          schema={chatSchema}
+        />
       </div>
 
       <footer className="statusbar" aria-label="Barra de status">

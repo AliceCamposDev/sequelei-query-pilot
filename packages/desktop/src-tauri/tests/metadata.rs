@@ -55,6 +55,7 @@ async fn get_databases_queries_sys_databases_and_parses_rows() {
             ],
         ],
         rows_affected: 2,
+        truncated: false,
     });
 
     let service = MetadataService::new();
@@ -95,6 +96,7 @@ async fn get_tables_views_and_procedures_query_sys_catalogs() {
                     SqlValue::Text("Clientes".to_string()),
                 ]],
                 rows_affected: 1,
+                truncated: false,
             }
         } else if lower.contains("sys.views") {
             QueryResult {
@@ -104,6 +106,7 @@ async fn get_tables_views_and_procedures_query_sys_catalogs() {
                     SqlValue::Text("vw_Faturamento".to_string()),
                 ]],
                 rows_affected: 1,
+                truncated: false,
             }
         } else {
             QueryResult {
@@ -113,6 +116,7 @@ async fn get_tables_views_and_procedures_query_sys_catalogs() {
                     SqlValue::Text("sp_FecharMes".to_string()),
                 ]],
                 rows_affected: 1,
+                truncated: false,
             }
         }
     });
@@ -196,6 +200,7 @@ async fn get_columns_queries_sys_columns_with_types_and_pk() {
             ],
         ],
         rows_affected: 2,
+        truncated: false,
     });
 
     let service = MetadataService::new();
@@ -256,6 +261,7 @@ async fn get_foreign_keys_queries_sys_foreign_keys() {
             SqlValue::Text("ClienteID".to_string()),
         ]],
         rows_affected: 1,
+        truncated: false,
     });
 
     let service = MetadataService::new();
@@ -293,6 +299,7 @@ async fn memory_cache_defaults_to_five_minutes_expires_and_supports_invalidation
             SqlValue::Text("Pedidos".to_string()),
         ]],
         rows_affected: 1,
+        truncated: false,
     });
 
     let service = MetadataService::with_ttl(Duration::from_millis(40));
@@ -327,6 +334,7 @@ async fn rejects_unsafe_identifiers_to_prevent_sql_injection() {
         columns: vec![],
         rows: vec![],
         rows_affected: 0,
+        truncated: false,
     });
     let service = MetadataService::new();
 
@@ -366,6 +374,7 @@ async fn create_database_executes_sanitized_ddl_and_invalidates_cache() {
                 columns: vec![],
                 rows: vec![],
                 rows_affected: 0,
+                truncated: false,
             }
         } else {
             QueryResult {
@@ -375,6 +384,7 @@ async fn create_database_executes_sanitized_ddl_and_invalidates_cache() {
                     SqlValue::Text("ONLINE".to_string()),
                 ]],
                 rows_affected: 1,
+                truncated: false,
             }
         }
     });
@@ -406,12 +416,23 @@ async fn create_database_executes_sanitized_ddl_and_invalidates_cache() {
     let _refreshed = service.get_databases(&mut executor, "conn-db").await.unwrap();
     assert_eq!(executor.call_count(), 3);
 
-    // Payload de SQL injection deve ser rejeitado sem chamar o executor
+    // Payload de SQL injection e nomes inválidos/sistema devem ser rejeitados sem chamar o executor
     let before_count = executor.call_count();
-    let bad = service
-        .create_database(&mut executor, "conn-db", "Test]; DROP DATABASE master; --")
-        .await;
-    assert!(matches!(bad, Err(MetadataError::InvalidIdentifier(_))));
+    for bad_name in [
+        "Test]; DROP DATABASE master; --",
+        "123InvalidStart",
+        "banco com espaco",
+        "master",
+        "tempdb",
+    ] {
+        let bad = service
+            .create_database(&mut executor, "conn-db", bad_name)
+            .await;
+        assert!(
+            matches!(bad, Err(MetadataError::InvalidIdentifier(_))),
+            "deveria rejeitar nome de banco inválido: {bad_name}"
+        );
+    }
     assert_eq!(executor.call_count(), before_count);
 }
 

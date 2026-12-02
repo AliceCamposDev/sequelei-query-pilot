@@ -1,16 +1,25 @@
+use std::fmt;
 use std::io;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use deadpool::managed::{Manager, Metrics, Pool, RecycleResult};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use tiberius::{Client, ColumnData, Config};
+use tiberius::{Client, ColumnData, Config, QueryItem};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::credential_store::SecretString;
+
 pub type SqlServerClient = Client<Compat<TcpStream>>;
+
+/// Limite padrão de linhas carregadas em memória por execução para evitar OOM no app e carga no SQL Server.
+pub const DEFAULT_MAX_RESULT_ROWS: usize = 10_000;
+/// Limite máximo configurável permitido para uma consulta.
+pub const MAX_ALLOWED_RESULT_ROWS: usize = 100_000;
 
 #[derive(Debug, Error)]
 pub enum SqlConnectionError {
@@ -28,6 +37,9 @@ pub enum SqlConnectionError {
 
     #[error("TLS is mandatory for remote host '{0}', but connection options have encryption disabled")]
     TlsRequiredForRemote(String),
+
+    #[error("SQL query execution blocked by safety policy: {0}")]
+    PolicyViolation(String),
 
     #[error("SQL query execution timed out after {0:?}")]
     Timeout(Duration),
@@ -103,15 +115,32 @@ pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<SqlValue>>,
     pub rows_affected: u64,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Método de autenticação SQL Server.
+/// Não deriva `Serialize` e redige `password` no `Debug`; a senha é zerada no `Drop` via `SecretString`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthMethod {
-    Sql { user: String, password: String },
+    Sql { user: String, password: SecretString },
     WindowsSspi,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql { user, .. } => f
+                .debug_struct("Sql")
+                .field("user", user)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::WindowsSspi => f.write_str("WindowsSspi"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ConnectionOptions {
     pub host: String,
     pub port: u16,
@@ -153,7 +182,10 @@ impl ConnectionOptions {
 
         match &self.auth {
             AuthMethod::Sql { user, password } => {
-                config.authentication(tiberius::AuthMethod::sql_server(user, password));
+                config.authentication(tiberius::AuthMethod::sql_server(
+                    user,
+                    password.expose_secret(),
+                ));
             }
             AuthMethod::WindowsSspi => {
                 config.authentication(tiberius::AuthMethod::Integrated);
@@ -256,43 +288,97 @@ pub async fn connect_sql_server(
 #[async_trait]
 pub trait SqlExecutor: Send + Sync {
     async fn execute(&mut self, sql: &str) -> Result<QueryResult, SqlConnectionError>;
+
+    async fn execute_with_row_limit(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<QueryResult, SqlConnectionError> {
+        let mut result = self.execute(sql).await?;
+        let limit = max_rows.clamp(1, MAX_ALLOWED_RESULT_ROWS);
+        if result.rows.len() > limit {
+            result.rows.truncate(limit);
+            result.rows_affected = result.rows.len() as u64;
+            result.truncated = true;
+        }
+        Ok(result)
+    }
 }
 
 #[async_trait]
 impl SqlExecutor for SqlServerClient {
     async fn execute(&mut self, sql: &str) -> Result<QueryResult, SqlConnectionError> {
-        let stream = self
+        self.execute_with_row_limit(sql, DEFAULT_MAX_RESULT_ROWS)
+            .await
+    }
+
+    async fn execute_with_row_limit(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<QueryResult, SqlConnectionError> {
+        let limit = max_rows.clamp(1, MAX_ALLOWED_RESULT_ROWS);
+        let mut stream = self
             .simple_query(sql)
             .await
             .map_err(SqlConnectionError::Query)?;
 
         let mut columns = Vec::new();
         let mut rows = Vec::new();
+        let mut truncated = false;
 
-        let results = stream
-            .into_results()
+        let mut current_columns = Vec::new();
+        let mut current_rows = Vec::new();
+        let mut current_truncated = false;
+
+        while let Some(item) = stream
+            .try_next()
             .await
-            .map_err(SqlConnectionError::Query)?;
-
-        for result_set in results {
-            if result_set.is_empty() {
-                continue;
-            }
-            let mut set_columns = Vec::new();
-            let mut set_rows = Vec::with_capacity(result_set.len());
-            for row in result_set {
-                if set_columns.is_empty() {
-                    set_columns = row
+            .map_err(SqlConnectionError::Query)?
+        {
+            match item {
+                QueryItem::Metadata(meta) => {
+                    if !current_rows.is_empty() {
+                        columns = std::mem::take(&mut current_columns);
+                        rows = std::mem::take(&mut current_rows);
+                        truncated = current_truncated;
+                    }
+                    current_columns = meta
                         .columns()
                         .iter()
                         .map(|c| c.name().to_string())
                         .collect();
+                    current_rows = Vec::new();
+                    current_truncated = false;
+                    if columns.is_empty() && !current_columns.is_empty() {
+                        columns = current_columns.clone();
+                    }
                 }
-                let row_values: Vec<SqlValue> = row.into_iter().map(SqlValue::from).collect();
-                set_rows.push(row_values);
+                QueryItem::Row(row) => {
+                    if current_rows.len() >= limit {
+                        current_truncated = true;
+                        columns = std::mem::take(&mut current_columns);
+                        rows = std::mem::take(&mut current_rows);
+                        truncated = true;
+                        break;
+                    }
+                    if current_columns.is_empty() {
+                        current_columns = row
+                            .columns()
+                            .iter()
+                            .map(|c| c.name().to_string())
+                            .collect();
+                    }
+                    let row_values: Vec<SqlValue> = row.into_iter().map(SqlValue::from).collect();
+                    current_rows.push(row_values);
+                }
             }
-            columns = set_columns;
-            rows = set_rows;
+        }
+
+        if !current_rows.is_empty() {
+            columns = current_columns;
+            rows = current_rows;
+            truncated = current_truncated;
         }
 
         let rows_affected = rows.len() as u64;
@@ -301,6 +387,7 @@ impl SqlExecutor for SqlServerClient {
             columns,
             rows,
             rows_affected,
+            truncated,
         })
     }
 }
@@ -311,7 +398,17 @@ pub async fn execute_query<E: SqlExecutor>(
     timeout: Option<Duration>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<QueryResult, SqlConnectionError> {
-    let query_future = executor.execute(sql);
+    execute_query_with_limit(executor, sql, timeout, cancellation, DEFAULT_MAX_RESULT_ROWS).await
+}
+
+pub async fn execute_query_with_limit<E: SqlExecutor>(
+    executor: &mut E,
+    sql: &str,
+    timeout: Option<Duration>,
+    cancellation: Option<&CancellationToken>,
+    max_rows: usize,
+) -> Result<QueryResult, SqlConnectionError> {
+    let query_future = executor.execute_with_row_limit(sql, max_rows);
 
     let cancellable = async {
         if let Some(token) = cancellation {
@@ -395,6 +492,7 @@ impl SqlExecutor for MockSqlExecutor {
                 columns: vec!["".to_string()],
                 rows: vec![vec![SqlValue::Int(1)]],
                 rows_affected: 1,
+                truncated: false,
             });
         }
 
@@ -402,6 +500,7 @@ impl SqlExecutor for MockSqlExecutor {
             columns: vec![],
             rows: vec![],
             rows_affected: 0,
+            truncated: false,
         })
     }
 }

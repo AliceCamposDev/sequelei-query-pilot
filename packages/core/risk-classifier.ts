@@ -1,6 +1,11 @@
-import { classifyCommand, type CommandKind } from './command-classifier';
-import { tokenize, type Token } from './highlighter';
+import {
+  parseSqlStatements,
+  type CommandKind,
+  type ParsedSqlStatement,
+} from './command-classifier';
 import { findTableReferences } from './nolock-injector';
+
+import type { Token } from './highlighter';
 
 export type RiskLevel = 'high' | 'low' | 'medium' | 'none';
 
@@ -15,22 +20,72 @@ export interface RiskAssessment {
   targetObject?: string;
 }
 
+const RISK_LEVEL_RANK: Record<RiskLevel, number> = {
+  high: 3,
+  low: 1,
+  medium: 2,
+  none: 0,
+};
+
+const CONFIRMATION_MODE_RANK: Record<ConfirmationMode, number> = {
+  keyword: 2,
+  none: 0,
+  object_name: 3,
+  simple: 1,
+};
+
+const COMMAND_KIND_RANK: Record<CommandKind, number> = {
+  ddl: 2,
+  read: 0,
+  write: 1,
+};
+
 /**
- * Classifica o nível de risco operacional de uma consulta T-SQL (RF-SG-01).
+ * Classifica o nível de risco operacional de uma consulta ou batch T-SQL (RF-SG-01).
+ * Avalia todas as instruções do batch e retorna o maior risco encontrado.
  *
  * - `select` com `nolock` (ou sem tabelas): `none`
  * - `select` sem `nolock`: `low` (aviso leve)
  * - `insert`: `low` (confirmação simples)
+ * - `select ... into`: `medium` (cria tabela e grava dados)
  * - `update` / `delete` com `where` válido: `medium`
  * - `update` / `delete` sem `where` ou com predicado sempre-verdadeiro (`where 1=1`): `high`
  * - `merge`: `medium`
  * - `truncate` / `drop`: `high`
- * - `create` / `alter` / `exec`: `medium` (DDL exige nome do objeto)
+ * - `create` / `alter` / `exec` / `execute`: `medium`
  */
 export function classifyRisk(sql: string): RiskAssessment {
-  const commandKind = classifyCommand(sql);
-  const tokens = tokenize(sql).filter((token) => token.kind !== 'comment');
-  const mainKeyword = extractMainKeyword(tokens);
+  const statements = parseSqlStatements(sql);
+  let highestRisk = classifyStatementRisk(statements[0]!);
+
+  for (let i = 1; i < statements.length; i += 1) {
+    const candidate = classifyStatementRisk(statements[i]!);
+    if (isHigherRisk(candidate, highestRisk)) {
+      highestRisk = candidate;
+    }
+  }
+
+  return highestRisk;
+}
+
+function isHigherRisk(candidate: RiskAssessment, current: RiskAssessment): boolean {
+  if (RISK_LEVEL_RANK[candidate.level] !== RISK_LEVEL_RANK[current.level]) {
+    return RISK_LEVEL_RANK[candidate.level] > RISK_LEVEL_RANK[current.level];
+  }
+  if (
+    CONFIRMATION_MODE_RANK[candidate.confirmationMode] !==
+    CONFIRMATION_MODE_RANK[current.confirmationMode]
+  ) {
+    return (
+      CONFIRMATION_MODE_RANK[candidate.confirmationMode] >
+      CONFIRMATION_MODE_RANK[current.confirmationMode]
+    );
+  }
+  return COMMAND_KIND_RANK[candidate.commandKind] > COMMAND_KIND_RANK[current.commandKind];
+}
+
+function classifyStatementRisk(statement: ParsedSqlStatement): RiskAssessment {
+  const { commandKind, isSelectInto, mainKeyword, mainTokens, tokens } = statement;
 
   if (commandKind === 'read') {
     const refs = findTableReferences(tokens).filter((ref) => !ref.isCte);
@@ -56,6 +111,18 @@ export function classifyRisk(sql: string): RiskAssessment {
   }
 
   if (commandKind === 'write') {
+    if (isSelectInto) {
+      const target = extractTargetObject(mainTokens, 'into');
+      return {
+        commandKind,
+        confirmationMode: 'simple',
+        level: 'medium',
+        reason: 'Comando SELECT ... INTO cria tabela e grava dados no banco.',
+        requiresConfirmation: true,
+        ...(target ? { targetObject: target } : {}),
+      };
+    }
+
     if (mainKeyword === 'insert') {
       return {
         commandKind,
@@ -77,7 +144,7 @@ export function classifyRisk(sql: string): RiskAssessment {
     }
 
     if (mainKeyword === 'truncate') {
-      const target = extractTargetObject(tokens, 'truncate');
+      const target = extractTargetObject(mainTokens, 'truncate');
       return {
         commandKind,
         confirmationMode: 'keyword',
@@ -89,7 +156,7 @@ export function classifyRisk(sql: string): RiskAssessment {
     }
 
     if (mainKeyword === 'update' || mainKeyword === 'delete') {
-      const whereIndex = findTopLevelWhereIndex(tokens);
+      const whereIndex = findTopLevelWhereIndex(mainTokens);
       if (whereIndex === -1) {
         return {
           commandKind,
@@ -100,7 +167,7 @@ export function classifyRisk(sql: string): RiskAssessment {
         };
       }
 
-      const whereTokens = sliceWhereCondition(tokens, whereIndex + 1);
+      const whereTokens = sliceWhereCondition(mainTokens, whereIndex + 1);
       if (isAlwaysTruePredicate(whereTokens)) {
         return {
           commandKind,
@@ -121,7 +188,7 @@ export function classifyRisk(sql: string): RiskAssessment {
     }
   }
 
-  const targetObject = extractTargetObject(tokens, mainKeyword);
+  const targetObject = extractTargetObject(mainTokens, mainKeyword);
 
   if (mainKeyword === 'drop') {
     return {
@@ -136,51 +203,13 @@ export function classifyRisk(sql: string): RiskAssessment {
 
   return {
     commandKind,
-    confirmationMode: mainKeyword === 'exec' ? 'simple' : 'object_name',
+    confirmationMode:
+      mainKeyword === 'exec' || mainKeyword === 'execute' ? 'simple' : 'object_name',
     level: 'medium',
     reason: `Operação DDL/procedimento (${mainKeyword.toUpperCase()}) altera estrutura ou executa rotina no banco.`,
     requiresConfirmation: true,
     ...(targetObject ? { targetObject } : {}),
   };
-}
-
-function extractMainKeyword(codeTokens: readonly Token[]): string {
-  let index = 0;
-
-  while (index < codeTokens.length) {
-    const token = codeTokens[index]!;
-    const lower = token.text.toLowerCase();
-
-    if (lower === 'use') {
-      index += 2;
-      if (codeTokens[index]?.text === ';') index += 1;
-      continue;
-    }
-
-    if (lower === 'if' && codeTokens[index + 1]?.text.toLowerCase() === 'exists') {
-      const openIdx = index + 2;
-      if (codeTokens[openIdx]?.text === '(') {
-        let depth = 0;
-        let probe = openIdx;
-        while (probe < codeTokens.length) {
-          if (codeTokens[probe]?.text === '(') depth += 1;
-          else if (codeTokens[probe]?.text === ')') {
-            depth -= 1;
-            if (depth === 0) {
-              index = probe + 1;
-              break;
-            }
-          }
-          probe += 1;
-        }
-        continue;
-      }
-    }
-
-    return lower;
-  }
-
-  return '';
 }
 
 function findTopLevelWhereIndex(codeTokens: readonly Token[]): number {
@@ -225,19 +254,16 @@ function isAlwaysTruePredicate(conditionTokens: readonly Token[]): boolean {
   const unwrapped = unwrapOuterParens(conditionTokens);
   if (unwrapped.length === 0) return true;
 
-  // Divide por OR no nível 0: se qualquer ramo do OR for sempre verdadeiro, o predicado inteiro é!
   const orBranches = splitTopLevelByKeyword(unwrapped, 'or');
   if (orBranches.length > 1) {
     return orBranches.some((branch) => isAlwaysTruePredicate(branch));
   }
 
-  // Divide por AND no nível 0: todos os ramos precisam ser sempre verdadeiros
   const andBranches = splitTopLevelByKeyword(unwrapped, 'and');
   if (andBranches.length > 1) {
     return andBranches.every((branch) => isAlwaysTruePredicate(branch));
   }
 
-  // `not 1 = 0` ou `not 0 = 1`
   if (unwrapped[0]?.text.toLowerCase() === 'not') {
     const inner = unwrapOuterParens(unwrapped.slice(1));
     if (inner.length === 3 && inner[1]?.text === '=') {
@@ -248,7 +274,6 @@ function isAlwaysTruePredicate(conditionTokens: readonly Token[]): boolean {
     return false;
   }
 
-  // `1 = 1`, `'a' = 'a'`, `0 = 0`, `1 <> 0`, `1 != 0`, `2 > 1`, `1 < 2`, `1 >= 1`, `1 <= 1`
   if (unwrapped.length === 3) {
     const left = unwrapped[0]!;
     const op = unwrapped[1]!.text;
@@ -270,7 +295,6 @@ function isAlwaysTruePredicate(conditionTokens: readonly Token[]): boolean {
       }
     }
 
-    // Identidade trivial coluna = coluna (ex.: Id = Id)
     if (
       op === '=' &&
       left.kind === 'identifier' &&
@@ -281,7 +305,6 @@ function isAlwaysTruePredicate(conditionTokens: readonly Token[]): boolean {
     }
   }
 
-  // `true` isolado
   if (unwrapped.length === 1 && unwrapped[0]!.text.toLowerCase() === 'true') {
     return true;
   }
@@ -357,7 +380,6 @@ function extractTargetObject(codeTokens: readonly Token[], keyword: string): str
     cursor += 1;
   }
 
-  // `drop table if exists dbo.Clientes`
   if (
     codeTokens[cursor]?.text.toLowerCase() === 'if' &&
     codeTokens[cursor + 1]?.text.toLowerCase() === 'exists'

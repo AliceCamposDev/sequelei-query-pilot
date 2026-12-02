@@ -1,11 +1,17 @@
 import { useEffect, useState } from 'react';
 
+import { ConfirmDialog } from './ConfirmDialog';
+
 import type {
   ConnectionEnvironment,
   ConnectionSummary,
   ConnectionTestResult,
   CreateConnectionPayload,
 } from '../services/connections';
+import type { RiskAssessment } from '@sequelei/core';
+
+const VALID_DB_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/;
+const RESERVED_SYSTEM_DBS = new Set(['master', 'model', 'msdb', 'tempdb']);
 
 export interface ConnectionManagerDialogProps {
   activeConnectionId: string | null;
@@ -15,7 +21,7 @@ export interface ConnectionManagerDialogProps {
   loading: boolean;
   onClose: () => void;
   onCreateConnection: (payload: CreateConnectionPayload) => Promise<ConnectionSummary>;
-  onCreateDatabase: (connectionId: string, dbName: string) => Promise<void>;
+  onCreateDatabase: (connectionId: string, dbName: string, confirmed?: boolean) => Promise<void>;
   onDeleteConnection: (id: string) => Promise<void>;
   onSelectConnection: (connection: ConnectionSummary) => void;
   onTestConnection: (id: string) => Promise<ConnectionTestResult>;
@@ -53,18 +59,22 @@ export function ConnectionManagerDialog({
     null,
   );
   const [creatingDb, setCreatingDb] = useState(false);
+  const [pendingDbCreate, setPendingDbCreate] = useState<{
+    connection: ConnectionSummary;
+    dbName: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !pendingDbCreate) {
         event.preventDefault();
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, pendingDbCreate]);
 
   if (!isOpen) return null;
 
@@ -116,19 +126,41 @@ export function ConnectionManagerDialog({
     }
   };
 
-  const handleCreateDb = async (event: React.FormEvent) => {
+  const handleRequestCreateDb = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!activeConnection || !newDbName.trim()) return;
+    if (!activeConnection) return;
 
+    const trimmedName = newDbName.trim();
+    if (!trimmedName) return;
+
+    if (
+      !VALID_DB_NAME_PATTERN.test(trimmedName) ||
+      RESERVED_SYSTEM_DBS.has(trimmedName.toLowerCase())
+    ) {
+      setDbFeedback({
+        kind: 'error',
+        text: 'Nome de banco inválido. Use apenas letras ASCII, números, "_" ou "-", iniciando por letra ou "_", sem nomes de sistema.',
+      });
+      return;
+    }
+
+    setDbFeedback(null);
+    setPendingDbCreate({ connection: activeConnection, dbName: trimmedName });
+  };
+
+  const handleConfirmCreateDb = async () => {
+    if (!pendingDbCreate) return;
+    const { connection, dbName } = pendingDbCreate;
+    setPendingDbCreate(null);
     setCreatingDb(true);
     setDbFeedback(null);
+
     try {
-      const createdName = newDbName.trim();
-      await onCreateDatabase(activeConnection.id, createdName);
+      await onCreateDatabase(connection.id, dbName, true);
       setNewDbName('');
       setDbFeedback({
         kind: 'success',
-        text: `Banco "${createdName}" criado e carregado no explorador.`,
+        text: `Banco "${dbName}" criado e carregado no explorador.`,
       });
     } catch (err) {
       setDbFeedback({
@@ -140,12 +172,27 @@ export function ConnectionManagerDialog({
     }
   };
 
+  const pendingCreateAssessment: RiskAssessment | null = pendingDbCreate
+    ? {
+        commandKind: 'ddl',
+        confirmationMode:
+          pendingDbCreate.connection.environment === 'production' ? 'keyword' : 'simple',
+        level: pendingDbCreate.connection.environment === 'production' ? 'high' : 'medium',
+        reason:
+          pendingDbCreate.connection.environment === 'production'
+            ? `Você está criando um novo banco de dados (${pendingDbCreate.dbName}) em uma conexão de PRODUÇÃO (${pendingDbCreate.connection.name}).`
+            : `Confirme a criação do novo banco de dados "${pendingDbCreate.dbName}" em ${pendingDbCreate.connection.name}.`,
+        requiresConfirmation: true,
+        targetObject: pendingDbCreate.dbName,
+      }
+    : null;
+
   return (
     <div
       className="modal-backdrop"
       role="presentation"
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !pendingDbCreate) onClose();
       }}
     >
       <div
@@ -239,7 +286,7 @@ export function ConnectionManagerDialog({
             <div className="create-db-box">
               <h3>Criar banco de dados</h3>
               {activeConnection ? (
-                <form className="create-db-form" onSubmit={(event) => void handleCreateDb(event)}>
+                <form className="create-db-form" onSubmit={handleRequestCreateDb}>
                   <label htmlFor="new-database-name">
                     Servidor ativo: <strong>{activeConnection.name}</strong>
                   </label>
@@ -400,6 +447,19 @@ export function ConnectionManagerDialog({
           </section>
         </div>
       </div>
+
+      {pendingDbCreate && pendingCreateAssessment && (
+        <ConfirmDialog
+          assessment={pendingCreateAssessment}
+          isOpen
+          onCancel={() => setPendingDbCreate(null)}
+          onConfirm={() => void handleConfirmCreateDb()}
+          {...(pendingDbCreate.connection.environment === 'production'
+            ? { requiredTextOverride: 'CONFIRMAR EM PRODUÇÃO' }
+            : {})}
+          sql={`create database [${pendingDbCreate.dbName}]`}
+        />
+      )}
     </div>
   );
 }

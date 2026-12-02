@@ -1,5 +1,10 @@
 {
   "name": "@sequelei/agent-proxy",
+  "version": "0.1.0",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "dev": "node src/index.ts",
+    "test": "vitest run --config vitest.config.ts"
+  }
 }

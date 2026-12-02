@@ -61,6 +61,7 @@ impl SqlExecutor for RecordingShowplanExecutor {
                 columns: vec![],
                 rows: vec![],
                 rows_affected: 0,
+                truncated: false,
             });
         }
 
@@ -72,6 +73,7 @@ impl SqlExecutor for RecordingShowplanExecutor {
             columns: vec!["Microsoft SQL Server 2005 XML Showplan".to_string()],
             rows: vec![vec![SqlValue::Text(self.xml_to_return.clone())]],
             rows_affected: 1,
+            truncated: false,
         })
     }
 }
@@ -174,4 +176,43 @@ fn parse_showplan_xml_generates_heuristic_suggestion_for_expensive_table_scan() 
     assert_eq!(plan.operators[0].cost_percent, 100.0);
     assert_eq!(plan.index_suggestions.len(), 1);
     assert!(plan.index_suggestions[0].contains("[dbo].[Pedidos]"));
+}
+
+#[tokio::test]
+async fn get_execution_plan_rejects_showplan_directives_and_multi_batch_sql() {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = RecordingShowplanExecutor {
+        commands: Arc::clone(&commands),
+        xml_to_return: SAMPLE_SHOWPLAN_XML.to_string(),
+        fail_query: false,
+    };
+
+    let showplan_off = get_execution_plan_with_executor(
+        &mut executor,
+        "SET SHOWPLAN_XML OFF; DROP TABLE dbo.Clientes;",
+    )
+    .await
+    .expect_err("deve rejeitar SET SHOWPLAN_XML OFF");
+    assert!(matches!(showplan_off, ExecutionPlanError::UnsafeSql(_)));
+
+    let multi_batch = get_execution_plan_with_executor(
+        &mut executor,
+        "select 1\nGO\ndelete from dbo.Clientes",
+    )
+    .await
+    .expect_err("deve rejeitar múltiplos batches com GO");
+    assert!(matches!(multi_batch, ExecutionPlanError::UnsafeSql(_)));
+
+    let multi_stmt = get_execution_plan_with_executor(
+        &mut executor,
+        "select 1; delete from dbo.Clientes",
+    )
+    .await
+    .expect_err("deve rejeitar múltiplas instruções separadas por ';'");
+    assert!(matches!(multi_stmt, ExecutionPlanError::UnsafeSql(_)));
+
+    assert!(
+        commands.lock().unwrap().is_empty(),
+        "nenhum comando deve ser enviado ao SQL Server quando o SQL for rejeitado"
+    );
 }

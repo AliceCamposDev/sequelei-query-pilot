@@ -301,6 +301,15 @@ impl<B: CredentialBackend> ConnectionManager<B> {
         db: &Connection,
         id: &str,
     ) -> Result<ConnectionOptions, ConnectionManagerError> {
+        let (_, options) = self.resolve_connection_with_summary(db, id)?;
+        Ok(options)
+    }
+
+    pub fn resolve_connection_with_summary(
+        &self,
+        db: &Connection,
+        id: &str,
+    ) -> Result<(ConnectionSummary, ConnectionOptions), ConnectionManagerError> {
         let valid_id = validate_id(id)?;
         let summary = find_summary_by_id(db, valid_id)?
             .ok_or_else(|| ConnectionManagerError::NotFound(valid_id.to_string()))?;
@@ -316,21 +325,23 @@ impl<B: CredentialBackend> ConnectionManager<B> {
                 .load_credential(&credential_key(&summary.id))?;
             AuthMethod::Sql {
                 user,
-                password: secret.expose_secret().to_string(),
+                password: secret,
             }
         } else {
             AuthMethod::WindowsSspi
         };
 
-        Ok(ConnectionOptions {
-            host: summary.host,
+        let options = ConnectionOptions {
+            host: summary.host.clone(),
             port: summary.port,
-            database: summary.database,
+            database: summary.database.clone(),
             auth,
             encrypt: summary.encrypt,
             trust_server_certificate: summary.trust_server_certificate,
             connection_timeout: Some(Duration::from_secs(5)),
-        })
+        };
+
+        Ok((summary, options))
     }
 
     pub async fn test_connection<T: ConnectionTester>(

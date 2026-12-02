@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sequelei_desktop::{
     connect_sql_server, create_sql_server_pool, execute_query, query_scalar_int, AuthMethod,
-    ConnectionOptions, MockSqlExecutor, QueryResult, SqlConnectionError, SqlValue,
+    ConnectionOptions, MockSqlExecutor, QueryResult, SecretString, SqlConnectionError, SqlValue,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +24,7 @@ async fn tls_mandatory_for_remote_host() {
         database: Some("producao".to_string()),
         auth: AuthMethod::Sql {
             user: "sa".to_string(),
-            password: "secret_password".to_string(),
+            password: SecretString::new("secret_password".to_string()),
         },
         encrypt: false,
         trust_server_certificate: false,
@@ -70,7 +70,7 @@ async fn auth_methods_windows_sspi_and_sql_auth_configured_properly() {
         database: Some("master".to_string()),
         auth: AuthMethod::Sql {
             user: "usuario_sql".to_string(),
-            password: "senha_forte".to_string(),
+            password: SecretString::new("senha_forte".to_string()),
         },
         encrypt: false,
         trust_server_certificate: true,
@@ -98,7 +98,7 @@ async fn pool_creates_successfully_with_deadpool() {
         database: Some("tempdb".to_string()),
         auth: AuthMethod::Sql {
             user: "sa".to_string(),
-            password: "password123".to_string(),
+            password: SecretString::new("password123".to_string()),
         },
         encrypt: false,
         trust_server_certificate: true,
@@ -142,6 +142,7 @@ async fn test_executes_select_with_varied_types_int_varchar_decimal_datetime_nul
             SqlValue::Float(3.14159),
         ]],
         rows_affected: 1,
+        truncated: false,
     };
 
     let sql = "select 42, 'Sequelei QueryPilot', 1234.56, '2026-10-05T06:00:00', null, 1, 3.14159";
@@ -212,4 +213,24 @@ async fn test_real_sql_server_connection_if_env_present() {
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0][0], SqlValue::Int(1));
     }
+}
+
+#[test]
+fn auth_method_sql_redacts_password_in_debug_output() {
+    let options = ConnectionOptions {
+        host: "127.0.0.1".to_string(),
+        port: 1433,
+        database: Some("SequeleiDev".to_string()),
+        auth: AuthMethod::Sql {
+            user: "sa".to_string(),
+            password: SecretString::new("UltraSecret#9876".to_string()),
+        },
+        encrypt: true,
+        trust_server_certificate: false,
+        connection_timeout: None,
+    };
+
+    let debug_str = format!("{options:?}");
+    assert!(!debug_str.contains("UltraSecret#9876"));
+    assert!(debug_str.contains("[REDACTED]"));
 }

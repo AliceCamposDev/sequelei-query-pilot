@@ -4,6 +4,7 @@ import { Provider } from 'react-redux';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from './App';
+import { chatReducer } from './store/chatSlice';
 import { executionReducer } from './store/executionSlice';
 import { explorerReducer } from './store/explorerSlice';
 import { preferencesReducer } from './store/preferencesSlice';
@@ -23,6 +24,7 @@ vi.mock('@monaco-editor/react', () => ({
 function renderApp() {
   const store = configureStore({
     reducer: {
+      chat: chatReducer,
       execution: executionReducer,
       explorer: explorerReducer,
       preferences: preferencesReducer,
@@ -184,9 +186,11 @@ describe('App integration', () => {
       target: { value: 'SequeleiLab' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Criar banco' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar e executar' }));
 
     expect(await screen.findByRole('treeitem', { name: /SequeleiLab/ })).not.toBeNull();
     expect(invoke).toHaveBeenCalledWith('create_database', {
+      confirmed: true,
       connectionId: 'conn-real-1',
       name: 'SequeleiLab',
     });

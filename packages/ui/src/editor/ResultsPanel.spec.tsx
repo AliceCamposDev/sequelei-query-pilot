@@ -189,4 +189,40 @@ describe('ResultsPanel', () => {
       expect(screen.getByText('65.0%')).not.toBeNull();
     });
   });
+
+  it('exibe aviso visual quando o resultado é truncado pelo limite de linhas do backend', () => {
+    const store = createStore();
+    store.dispatch(
+      startExecution({
+        executableSql: 'select * from dbo.TabelaEnorme with (nolock)',
+        executionId: 'exec-trunc-1',
+        nolockApplied: true,
+        warnings: [],
+      }),
+    );
+    store.dispatch(
+      completeExecution({
+        columns: ['Id'],
+        durationMs: 42,
+        executionId: 'exec-trunc-1',
+        maxRows: 10_000,
+        rows: [[{ type: 'Int', value: 1 }]],
+        rowsAffected: 1,
+        truncated: true,
+      }),
+    );
+
+    render(
+      <Provider store={store}>
+        <ResultsPanel sql="select * from dbo.TabelaEnorme with (nolock)" tabTitle="Enorme" />
+      </Provider>,
+    );
+
+    expect(screen.getByTestId('truncated-result-warning').textContent).toContain('truncado');
+    expect(
+      store
+        .getState()
+        .execution.messages.some((msg) => msg.level === 'warning' && msg.text.includes('10000')),
+    ).toBe(true);
+  });
 });

@@ -8,7 +8,11 @@ use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 use tokio_util::sync::CancellationToken;
 
-use crate::sql_connection::{execute_query, SqlConnectionError, SqlExecutor, SqlValue};
+use crate::connections::ConnectionEnvironment;
+use crate::sql_connection::{
+    execute_query_with_limit, SqlConnectionError, SqlExecutor, SqlValue, DEFAULT_MAX_RESULT_ROWS,
+    MAX_ALLOWED_RESULT_ROWS,
+};
 
 /// Timeout padrão obrigatório para execução de queries (30 segundos — RF-ED-05).
 pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 30_000;
@@ -24,6 +28,11 @@ pub struct ExecuteQueryOptions {
     pub connection_id: Option<String>,
     pub execution_id: Option<String>,
     pub timeout_ms: Option<u64>,
+    pub max_rows: Option<usize>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl ExecuteQueryOptions {
@@ -33,6 +42,13 @@ impl ExecuteQueryOptions {
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_QUERY_TIMEOUT_MS);
         Duration::from_millis(ms)
+    }
+
+    pub fn resolved_max_rows(&self) -> usize {
+        self.max_rows
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_MAX_RESULT_ROWS)
+            .clamp(1, MAX_ALLOWED_RESULT_ROWS)
     }
 }
 
@@ -44,6 +60,10 @@ pub struct ExecuteQueryResponse {
     pub rows: Vec<Vec<SqlValue>>,
     pub rows_affected: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub max_rows: Option<usize>,
 }
 
 impl ExecuteQueryResponse {
@@ -146,6 +166,363 @@ where
     total_chunks
 }
 
+/// Validação defensiva no backend Rust contra bypass de confirmação em produção ou modo somente leitura.
+/// Inspeciona todas as instruções do batch (incluindo CTEs, `SELECT ... INTO`, `EXECUTE`, `IF`/`BEGIN` e DDL).
+pub fn validate_sql_execution_policy(
+    sql: &str,
+    environment: &ConnectionEnvironment,
+    read_only: bool,
+    confirmed: bool,
+) -> Result<(), SqlConnectionError> {
+    if sql.trim().is_empty() {
+        return Err(SqlConnectionError::Pool(
+            "SQL não pode estar vazio para execução".to_string(),
+        ));
+    }
+
+    let strictly_read_only = is_strictly_read_only_sql(sql);
+
+    if read_only && !strictly_read_only {
+        return Err(SqlConnectionError::PolicyViolation(
+            "Modo somente leitura ativo: apenas consultas de leitura (SELECT) são permitidas."
+                .to_string(),
+        ));
+    }
+
+    if *environment == ConnectionEnvironment::Production && !strictly_read_only && !confirmed {
+        return Err(SqlConnectionError::PolicyViolation(
+            "Conexão de produção exige confirmação explícita (confirmed=true) para comandos de escrita, DDL ou batches não-somente-leitura.".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Retorna `true` somente quando TODAS as instruções do batch são estritamente de leitura segura
+/// (`SELECT` sem `INTO`, `WITH ... SELECT` sem `INTO`, `USE`, `DECLARE`), operando em modo fail-closed.
+pub fn is_strictly_read_only_sql(sql: &str) -> bool {
+    let tokens = tokenize_sql_words(sql);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    const MUTATING_VERBS: &[&str] = &[
+        "insert",
+        "update",
+        "delete",
+        "merge",
+        "truncate",
+        "create",
+        "alter",
+        "drop",
+        "exec",
+        "execute",
+        "grant",
+        "revoke",
+        "deny",
+        "backup",
+        "restore",
+        "shutdown",
+        "dbcc",
+        "bulk",
+        "reconfigure",
+        "kill",
+        "openrowset",
+        "opendatasource",
+        "sp_executesql",
+        "xp_cmdshell",
+        "set",
+    ];
+
+    // Qualquer verbo mutante/DDL/administrativo em nível 0 bloqueia imediatamente (fail-closed)
+    let mut depth = 0usize;
+    for tok in &tokens {
+        if tok == "(" {
+            depth += 1;
+            continue;
+        }
+        if tok == ")" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 0 && MUTATING_VERBS.contains(&tok.as_str()) {
+            return false;
+        }
+    }
+
+    // Divide em segmentos por `;` no nível 0 e valida cada segmento individualmente
+    let mut segments: Vec<&[String]> = Vec::new();
+    let mut seg_start = 0usize;
+    depth = 0;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (tok == ";" || tok == "go") {
+            if idx > seg_start {
+                segments.push(&tokens[seg_start..idx]);
+            }
+            seg_start = idx + 1;
+        }
+    }
+    if seg_start < tokens.len() {
+        segments.push(&tokens[seg_start..]);
+    }
+
+    if segments.is_empty() {
+        return false;
+    }
+
+    for seg in segments {
+        if !segment_is_read_only(seg) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn segment_is_read_only(seg: &[String]) -> bool {
+    let mut idx = 0usize;
+    let mut saw_read_or_setup = false;
+
+    while idx < seg.len() {
+        let tok = seg[idx].as_str();
+        match tok {
+            "use" => {
+                saw_read_or_setup = true;
+                idx += 2;
+            }
+            "begin" | "end" | "else" => {
+                idx += 1;
+            }
+            "declare" => {
+                saw_read_or_setup = true;
+                idx += 1;
+                let mut depth = 0usize;
+                while idx < seg.len() {
+                    if seg[idx] == "(" {
+                        depth += 1;
+                    } else if seg[idx] == ")" {
+                        depth = depth.saturating_sub(1);
+                    } else if depth == 0 && matches!(seg[idx].as_str(), "select" | "with" | "use" | "declare" | "if" | "begin") {
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            "if" => {
+                idx += 1;
+                let mut depth = 0usize;
+                while idx < seg.len() {
+                    if seg[idx] == "(" {
+                        depth += 1;
+                    } else if seg[idx] == ")" {
+                        depth = depth.saturating_sub(1);
+                    } else if depth == 0 && matches!(seg[idx].as_str(), "select" | "with" | "begin" | "declare" | "use" | "if") {
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            "with" => {
+                let Some(after_cte) = skip_cte_tokens(seg, idx) else {
+                    return false;
+                };
+                if seg.get(after_cte).map(String::as_str) != Some("select") {
+                    return false;
+                }
+                if select_has_into(seg, after_cte) {
+                    return false;
+                }
+                saw_read_or_setup = true;
+                idx = after_cte + 1;
+                break;
+            }
+            "select" => {
+                if select_has_into(seg, idx) {
+                    return false;
+                }
+                saw_read_or_setup = true;
+                idx += 1;
+                break;
+            }
+            _ => return false,
+        }
+    }
+
+    // Verifica que nenhum `SELECT ... INTO` adicional apareça no restante do segmento (ex.: segunda consulta sem `;`)
+    let mut depth = 0usize;
+    while idx < seg.len() {
+        let tok = seg[idx].as_str();
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && tok == "select" && select_has_into(seg, idx) {
+            return false;
+        }
+        idx += 1;
+    }
+
+    saw_read_or_setup
+}
+
+fn skip_cte_tokens(tokens: &[String], with_idx: usize) -> Option<usize> {
+    let mut cursor = with_idx + 1;
+    while cursor < tokens.len() {
+        // Nome da CTE
+        cursor += 1;
+        // Lista opcional de colunas `(...)`
+        if tokens.get(cursor).map(String::as_str) == Some("(") {
+            cursor = find_matching_paren(tokens, cursor)? + 1;
+        }
+        if tokens.get(cursor).map(String::as_str) != Some("as") {
+            return None;
+        }
+        cursor += 1;
+        if tokens.get(cursor).map(String::as_str) != Some("(") {
+            return None;
+        }
+        cursor = find_matching_paren(tokens, cursor)? + 1;
+        if tokens.get(cursor).map(String::as_str) == Some(",") {
+            cursor += 1;
+            continue;
+        }
+        return Some(cursor);
+    }
+    None
+}
+
+fn find_matching_paren(tokens: &[String], open_idx: usize) -> Option<usize> {
+    if tokens.get(open_idx).map(String::as_str) != Some("(") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn select_has_into(tokens: &[String], select_idx: usize) -> bool {
+    let mut depth = 0usize;
+    for tok in tokens.iter().skip(select_idx + 1) {
+        if tok == "(" {
+            depth += 1;
+            continue;
+        }
+        if tok == ")" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth > 0 {
+            continue;
+        }
+        match tok.as_str() {
+            "from" | "union" | "except" | "intersect" | ";" => return false,
+            "into" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn tokenize_sql_words(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comentário de linha `--`
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Comentário de bloco `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Literal string `'...'`
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push("'str'".to_string());
+            continue;
+        }
+        // Identificador entre colchetes `[...]`
+        if b == b'[' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b']' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(sql[start..i].to_ascii_lowercase());
+            continue;
+        }
+        if matches!(b, b'(' | b')' | b';' | b',') {
+            tokens.push((b as char).to_string());
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'@' || b == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+            {
+                i += 1;
+            }
+            tokens.push(sql[start..i].to_ascii_lowercase());
+            continue;
+        }
+
+        let ch = sql[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    tokens
+}
+
 struct CompactQueryResultView<'a> {
     response: &'a ExecuteQueryResponse,
     column_types: Vec<&'static str>,
@@ -153,13 +530,14 @@ struct CompactQueryResultView<'a> {
 
 impl Serialize for CompactQueryResultView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("CompactQueryResult", 6)?;
+        let mut state = serializer.serialize_struct("CompactQueryResult", 7)?;
         state.serialize_field("executionId", &self.response.execution_id)?;
         state.serialize_field("columns", &self.response.columns)?;
         state.serialize_field("columnTypes", &self.column_types)?;
         state.serialize_field("rows", &CompactRowsView(&self.response.rows))?;
         state.serialize_field("rowsAffected", &self.response.rows_affected)?;
         state.serialize_field("durationMs", &self.response.duration_ms)?;
+        state.serialize_field("truncated", &self.response.truncated)?;
         state.end()
     }
 }
@@ -287,13 +665,21 @@ impl ExecutionRegistry {
         sql: &str,
         options: ExecuteQueryOptions,
     ) -> Result<ExecuteQueryResponse, SqlConnectionError> {
-        if sql.trim().is_empty() {
-            return Err(SqlConnectionError::Pool(
-                "SQL não pode estar vazio para execução".to_string(),
-            ));
-        }
+        self.execute_with_policy(executor, sql, options, &ConnectionEnvironment::Dev)
+            .await
+    }
+
+    pub async fn execute_with_policy<E: SqlExecutor>(
+        &self,
+        executor: &mut E,
+        sql: &str,
+        options: ExecuteQueryOptions,
+        environment: &ConnectionEnvironment,
+    ) -> Result<ExecuteQueryResponse, SqlConnectionError> {
+        validate_sql_execution_policy(sql, environment, options.read_only, options.confirmed)?;
 
         let timeout = options.resolved_timeout();
+        let max_rows = options.resolved_max_rows();
         let (execution_id, token) = self.register(options.execution_id);
         let _cleanup = ExecutionCleanupGuard {
             registry: self,
@@ -301,7 +687,8 @@ impl ExecutionRegistry {
         };
 
         let started_at = Instant::now();
-        let result = execute_query(executor, sql, Some(timeout), Some(&token)).await?;
+        let result =
+            execute_query_with_limit(executor, sql, Some(timeout), Some(&token), max_rows).await?;
 
         Ok(ExecuteQueryResponse {
             execution_id,
@@ -309,6 +696,8 @@ impl ExecutionRegistry {
             rows: result.rows,
             rows_affected: result.rows_affected,
             duration_ms: started_at.elapsed().as_millis() as u64,
+            truncated: result.truncated,
+            max_rows: Some(max_rows),
         })
     }
 

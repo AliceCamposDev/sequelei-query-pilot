@@ -7,12 +7,25 @@ node_modules/
 .env.*
 !.env.example
 
-# Logs
+# Logs and local audit trails
 *.log
+*.jsonl
+logs/
 npm-debug.log*
 pnpm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Local SQLite databases, saved queries and exports
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.corrupt
+*.sqlite
+*.sqlite3
+exports/
+saved_queries/
 
 # Build output
 build/

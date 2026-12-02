@@ -20,8 +20,13 @@ export function createDatabase(
   connectionId: string,
   name: string,
   invoke: MetadataInvoker,
+  confirmed?: boolean,
 ): Promise<DatabaseInfo> {
-  return invoke<DatabaseInfo>('create_database', { connectionId, name });
+  return invoke<DatabaseInfo>('create_database', {
+    ...(confirmed !== undefined ? { confirmed } : {}),
+    connectionId,
+    name,
+  });
 }
 
 export function getTables(

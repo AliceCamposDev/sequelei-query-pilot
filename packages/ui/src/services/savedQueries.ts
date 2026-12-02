@@ -72,6 +72,15 @@ function writeLocalVersions(map: Record<string, SavedQueryVersionDto[]>): void {
   }
 }
 
+function clearLocalSavedQueriesMirror(): void {
+  try {
+    localStorage.removeItem(LOCAL_QUERIES_KEY);
+    localStorage.removeItem(LOCAL_VERSIONS_KEY);
+  } catch {
+    // Ignora storage indisponível
+  }
+}
+
 function getInvoker(invoke?: SavedQueriesInvoker): SavedQueriesInvoker | undefined {
   return invoke ?? window.__TAURI__?.core?.invoke;
 }
@@ -81,6 +90,7 @@ export async function listSavedQueriesCommand(
 ): Promise<SavedQueryDto[]> {
   const resolved = getInvoker(invoke);
   if (resolved) {
+    clearLocalSavedQueriesMirror();
     const result = await resolved<SavedQueryDto[]>('list_saved_queries');
     return Array.isArray(result) ? result : [];
   }

@@ -63,7 +63,7 @@ export function RunButton({
   const isRunning = execution.status === 'running';
 
   const executePrepared = useCallback(
-    async (prepared: PrepareSqlResult, executionId: string) => {
+    async (prepared: PrepareSqlResult, executionId: string, confirmed = false) => {
       dispatch(
         startExecution({
           executableSql: prepared.executableSql,
@@ -77,6 +77,7 @@ export function RunButton({
         const response = await executeQueryCommand(
           prepared.executableSql,
           {
+            ...(confirmed ? { confirmed: true } : {}),
             ...(connectionId ? { connectionId } : {}),
             executionId,
             timeoutMs: queryTimeoutMs,
@@ -131,7 +132,7 @@ export function RunButton({
     if (!pendingExecution) return;
     const target = pendingExecution;
     setPendingExecution(null);
-    void executePrepared(target.prepared, target.executionId);
+    void executePrepared(target.prepared, target.executionId, true);
   }, [executePrepared, pendingExecution]);
 
   const handleCancelPending = useCallback(() => {
@@ -162,7 +163,9 @@ export function RunButton({
   }, [handleRun, isRunning, pendingExecution]);
 
   const productionWritePhrase =
-    environment === 'production' && pendingExecution?.assessment.commandKind === 'write'
+    environment === 'production' &&
+    pendingExecution &&
+    pendingExecution.assessment.commandKind !== 'read'
       ? 'CONFIRMAR EM PRODUÇÃO'
       : undefined;
 
