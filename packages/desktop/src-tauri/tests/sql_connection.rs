@@ -50,7 +50,10 @@ async fn tls_allowed_or_disabled_for_local_host() {
         host: "localhost".to_string(),
         port: 1433,
         database: Some("devdb".to_string()),
-        auth: AuthMethod::WindowsSspi,
+        auth: AuthMethod::Sql {
+            user: "sa".to_string(),
+            password: SecretString::new("dev_password".to_string()),
+        },
         encrypt: false,
         trust_server_certificate: true,
         connection_timeout: Some(Duration::from_secs(3)),
@@ -87,7 +90,14 @@ async fn auth_methods_windows_sspi_and_sql_auth_configured_properly() {
         trust_server_certificate: true,
         connection_timeout: None,
     };
+    #[cfg(windows)]
     assert!(sspi_options.to_tiberius_config().is_ok());
+
+    #[cfg(not(windows))]
+    assert!(matches!(
+        sspi_options.to_tiberius_config(),
+        Err(SqlConnectionError::UnsupportedAuth(_))
+    ));
 }
 
 #[tokio::test]

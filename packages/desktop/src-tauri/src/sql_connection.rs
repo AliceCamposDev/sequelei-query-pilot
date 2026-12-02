@@ -38,6 +38,9 @@ pub enum SqlConnectionError {
     #[error("TLS is mandatory for remote host '{0}', but connection options have encryption disabled")]
     TlsRequiredForRemote(String),
 
+    #[error("unsupported SQL authentication method on this platform: {0}")]
+    UnsupportedAuth(String),
+
     #[error("SQL query execution blocked by safety policy: {0}")]
     PolicyViolation(String),
 
@@ -187,8 +190,15 @@ impl ConnectionOptions {
                     password.expose_secret(),
                 ));
             }
+            #[cfg(windows)]
             AuthMethod::WindowsSspi => {
                 config.authentication(tiberius::AuthMethod::Integrated);
+            }
+            #[cfg(not(windows))]
+            AuthMethod::WindowsSspi => {
+                return Err(SqlConnectionError::UnsupportedAuth(
+                    "Windows SSPI authentication is only available on Windows".to_string(),
+                ));
             }
         }
 
