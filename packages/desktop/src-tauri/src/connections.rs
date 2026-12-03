@@ -34,19 +34,34 @@ impl ConnectionEnvironment {
     }
 
     fn from_db_str(value: &str) -> Self {
-        match value {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dev" => Self::Dev,
             "staging" => Self::Staging,
             "production" => Self::Production,
-            _ => Self::Dev,
+            // Fail-safe: valores corrompidos ou desconhecidos recebem proteções de produção.
+            _ => Self::Production,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CreateAuthPayload {
     Sql { user: String, password: String },
     WindowsSspi,
+}
+
+impl std::fmt::Debug for CreateAuthPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sql { user, .. } => f
+                .debug_struct("Sql")
+                .field("user", user)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::WindowsSspi => f.write_str("WindowsSspi"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -220,13 +235,13 @@ impl<B: CredentialBackend> ConnectionManager<B> {
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 host TEXT NOT NULL,
-                port INTEGER NOT NULL DEFAULT 1433,
+                port INTEGER NOT NULL DEFAULT 1433 CHECK (port BETWEEN 1 AND 65535),
                 database TEXT,
-                auth_type TEXT NOT NULL,
+                auth_type TEXT NOT NULL CHECK (auth_type IN ('sql', 'windows_sspi')),
                 username TEXT,
                 encrypt INTEGER NOT NULL DEFAULT 1,
                 trust_server_certificate INTEGER NOT NULL DEFAULT 0,
-                environment TEXT NOT NULL DEFAULT 'dev',
+                environment TEXT NOT NULL DEFAULT 'dev' CHECK (environment IN ('dev', 'staging', 'production')),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )",
             [],
@@ -364,8 +379,7 @@ impl<B: CredentialBackend> ConnectionManager<B> {
         let summary = find_summary_by_id(db, valid_id)?
             .ok_or_else(|| ConnectionManagerError::NotFound(valid_id.to_string()))?;
 
-        db.execute("DELETE FROM connection WHERE id = ?1", params![summary.id])?;
-
+        // Remove o segredo do keyring primeiro para evitar credenciais órfãs caso o keyring falhe.
         if summary.auth_type == "sql" {
             match self
                 .credentials
@@ -375,6 +389,8 @@ impl<B: CredentialBackend> ConnectionManager<B> {
                 Err(err) => return Err(ConnectionManagerError::Credential(err)),
             }
         }
+
+        db.execute("DELETE FROM connection WHERE id = ?1", params![summary.id])?;
 
         Ok(())
     }
@@ -466,7 +482,7 @@ fn validate_create_payload(
         CreateAuthPayload::WindowsSspi => ("windows_sspi", None, None),
     };
 
-    // Aplica política SEC-06 (TLS obrigatório para hosts remotos)
+    // Aplica política SEC-06 (TLS obrigatório para hosts remotos e certificado válido em produção remota)
     let policy_probe = ConnectionOptions {
         host: host.clone(),
         port,
@@ -479,6 +495,15 @@ fn validate_create_payload(
     policy_probe
         .validate_tls_policy()
         .map_err(|err| ConnectionManagerError::Validation(err.to_string()))?;
+
+    if policy_probe.is_remote()
+        && environment == ConnectionEnvironment::Production
+        && trust_server_certificate
+    {
+        return Err(ConnectionManagerError::Validation(
+            "TrustServerCertificate não é permitido em conexões remotas de produção (validação estrita de certificado TLS obrigatória)".to_string(),
+        ));
+    }
 
     Ok(ValidatedConnection {
         name,

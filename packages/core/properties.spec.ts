@@ -73,15 +73,16 @@ describe('propriedades e fuzzing do núcleo SQL', () => {
     ];
 
     for (let index = 0; index < 150; index += 1) {
+      const expected = index % 3 === 0 ? 'read' : index % 3 === 1 ? 'write' : 'ddl';
       const sql =
-        index % 3 === 0
+        expected === 'read'
           ? generateValidSelect(rng)
-          : index % 3 === 1
+          : expected === 'write'
             ? pick(rng, writeTemplates)
             : pick(rng, ddlTemplates);
 
       const kind = classifyCommand(sql);
-      expect(['read', 'write', 'ddl']).toContain(kind);
+      expect(kind).toBe(expected);
     }
   });
 

@@ -130,4 +130,35 @@ describe('buildPrompt (Dia 68–69)', () => {
     expect(lastMessage).toContain('[mensagem do usuário truncada por limite de caracteres]');
     expect(built.estimatedTokens).toBeLessThanOrEqual(2000);
   });
+
+  it('enriquece e prioriza a tabela selecionada no explorador mesmo quando o schema é truncado', () => {
+    const built = buildPrompt({
+      maxTokens: 500,
+      schema: {
+        database: 'SequeleiDev',
+        tables: [
+          ...Array.from({ length: 40 }, (_, i) => ({
+            columns: [{ isPrimaryKey: true, name: 'Id', type: 'int' }],
+            name: `TabelaGenerica_${i}`,
+            schema: 'dbo',
+          })),
+          {
+            columns: [
+              { isPrimaryKey: true, name: 'Id', type: 'int' },
+              { name: 'ChaveFoco', type: 'varchar(50)' },
+            ],
+            name: 'PedidosPrioritarios',
+            schema: 'dbo',
+          },
+        ],
+      },
+      selectedTable: 'dbo.PedidosPrioritarios',
+      userMessage: 'Liste os registros mais recentes',
+    });
+
+    const lastMessage = built.messages[built.messages.length - 1]!.content;
+    expect(built.contextSummary.selectedTable).toBe('dbo.PedidosPrioritarios');
+    expect(lastMessage).toContain('- dbo.PedidosPrioritarios [SELECIONADA]');
+    expect(lastMessage).toContain('Tabela selecionada no explorador: dbo.PedidosPrioritarios');
+  });
 });

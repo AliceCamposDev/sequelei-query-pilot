@@ -69,6 +69,7 @@ export const KEYWORDS = new Set([
   'outer',
   'over',
   'partition',
+  'percent',
   'right',
   'rows',
   'select',
@@ -105,6 +106,7 @@ export const FUNCS = new Set([
   'getdate',
   'getutcdate',
   'isnull',
+  'left',
   'len',
   'lower',
   'ltrim',
@@ -114,6 +116,7 @@ export const FUNCS = new Set([
   'nullif',
   'rank',
   'replace',
+  'right',
   'round',
   'row_number',
   'rtrim',
@@ -142,52 +145,256 @@ export const TYPES = new Set([
   'varchar',
 ]);
 
-const TOKEN_PATTERN =
-  /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|-?\d+(?:\.\d+)?|<>|<=|>=|!=|[=<>+\-*/%]|[(),.;]|\[[^\]]+\]|(?:@@?|##?)[A-Za-z_][\w$]*|[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*/gy;
+function isWordStart(ch: string): boolean {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_';
+}
 
-/** Tokeniza SQL sem interpretar palavras dentro de strings ou comentários. */
+function isWordPart(ch: string): boolean {
+  return isWordStart(ch) || (ch >= '0' && ch <= '9') || ch === '$';
+}
+
+function isDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+function isHexDigit(ch: string): boolean {
+  return isDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+function isWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function hasNextOpenParen(sql: string, end: number): boolean {
+  let cursor = end;
+  while (cursor < sql.length && isWhitespace(sql[cursor]!)) {
+    cursor += 1;
+  }
+  return sql[cursor] === '(';
+}
+
+function canStartNegativeNumber(prevToken: Token | undefined): boolean {
+  if (!prevToken) return true;
+  if (prevToken.kind === 'keyword') return true;
+  if (prevToken.kind === 'operator') {
+    return prevToken.text !== ')' && prevToken.text !== '.';
+  }
+  return false;
+}
+
+/**
+ * Tokeniza T-SQL tratando strings Unicode (`N'...'`), identificadores entre colchetes (`[...]`)
+ * e aspas duplas (`"..."`), comentários de bloco aninhados, operadores compostos
+ * e subtração vs números negativos sem interpretar palavras dentro de strings ou comentários.
+ */
 export function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];
-  const pattern = new RegExp(TOKEN_PATTERN.source, TOKEN_PATTERN.flags);
   let cursor = 0;
+  const len = sql.length;
 
-  while (cursor < sql.length) {
-    pattern.lastIndex = cursor;
-    const match = pattern.exec(sql);
+  while (cursor < len) {
+    const ch = sql[cursor]!;
 
-    if (!match) {
+    if (isWhitespace(ch)) {
       cursor += 1;
       continue;
     }
 
-    const text = match[0];
-    const start = match.index;
-    const end = start + text.length;
-    const kind = classifyToken(text, sql, end);
+    // Comentário de linha --
+    if (ch === '-' && sql[cursor + 1] === '-') {
+      const start = cursor;
+      cursor += 2;
+      while (cursor < len && sql[cursor] !== '\n' && sql[cursor] !== '\r') {
+        cursor += 1;
+      }
+      tokens.push({ end: cursor, kind: 'comment', start, text: sql.slice(start, cursor) });
+      continue;
+    }
 
-    tokens.push({ end, kind, start, text });
-    cursor = end;
+    // Comentário de bloco /* ... */ com suporte a aninhamento T-SQL e proteção a não-fechamento
+    if (ch === '/' && sql[cursor + 1] === '*') {
+      const start = cursor;
+      cursor += 2;
+      let depth = 1;
+      while (cursor < len && depth > 0) {
+        if (sql[cursor] === '/' && sql[cursor + 1] === '*') {
+          depth += 1;
+          cursor += 2;
+        } else if (sql[cursor] === '*' && sql[cursor + 1] === '/') {
+          depth -= 1;
+          cursor += 2;
+        } else {
+          cursor += 1;
+        }
+      }
+      tokens.push({ end: cursor, kind: 'comment', start, text: sql.slice(start, cursor) });
+      continue;
+    }
+
+    // String Unicode N'...' ou string simples '...' (com escape '' e proteção a não-fechamento)
+    if (ch === "'" || ((ch === 'N' || ch === 'n') && sql[cursor + 1] === "'")) {
+      const start = cursor;
+      cursor += ch === "'" ? 1 : 2;
+      while (cursor < len) {
+        if (sql[cursor] === "'") {
+          if (sql[cursor + 1] === "'") {
+            cursor += 2;
+            continue;
+          }
+          cursor += 1;
+          break;
+        }
+        cursor += 1;
+      }
+      tokens.push({ end: cursor, kind: 'string', start, text: sql.slice(start, cursor) });
+      continue;
+    }
+
+    // Identificador entre aspas duplas "..." (escape "")
+    if (ch === '"') {
+      const start = cursor;
+      cursor += 1;
+      while (cursor < len) {
+        if (sql[cursor] === '"') {
+          if (sql[cursor + 1] === '"') {
+            cursor += 2;
+            continue;
+          }
+          cursor += 1;
+          break;
+        }
+        cursor += 1;
+      }
+      tokens.push({ end: cursor, kind: 'identifier', start, text: sql.slice(start, cursor) });
+      continue;
+    }
+
+    // Identificador entre colchetes [...] (escape ]])
+    if (ch === '[') {
+      const start = cursor;
+      cursor += 1;
+      while (cursor < len) {
+        if (sql[cursor] === ']') {
+          if (sql[cursor + 1] === ']') {
+            cursor += 2;
+            continue;
+          }
+          cursor += 1;
+          break;
+        }
+        cursor += 1;
+      }
+      tokens.push({ end: cursor, kind: 'identifier', start, text: sql.slice(start, cursor) });
+      continue;
+    }
+
+    // Literal hexadecimal 0x...
+    if (ch === '0' && (sql[cursor + 1] === 'x' || sql[cursor + 1] === 'X')) {
+      const start = cursor;
+      cursor += 2;
+      while (cursor < len && isHexDigit(sql[cursor]!)) {
+        cursor += 1;
+      }
+      tokens.push({ end: cursor, kind: 'number', start, text: sql.slice(start, cursor) });
+      continue;
+    }
+
+    // Número (só aceita sinal negativo unário quando o contexto permite)
+    const prevCodeToken = tokens[tokens.length - 1];
+    if (
+      isDigit(ch) ||
+      (ch === '-' && isDigit(sql[cursor + 1] ?? '') && canStartNegativeNumber(prevCodeToken))
+    ) {
+      const start = cursor;
+      if (ch === '-') cursor += 1;
+      while (cursor < len && isDigit(sql[cursor]!)) {
+        cursor += 1;
+      }
+      if (sql[cursor] === '.' && isDigit(sql[cursor + 1] ?? '')) {
+        cursor += 1;
+        while (cursor < len && isDigit(sql[cursor]!)) {
+          cursor += 1;
+        }
+      }
+      tokens.push({ end: cursor, kind: 'number', start, text: sql.slice(start, cursor) });
+      continue;
+    }
+
+    // Operadores compostos (2 caracteres)
+    const twoChar = sql.slice(cursor, cursor + 2);
+    if (
+      twoChar === '<>' ||
+      twoChar === '<=' ||
+      twoChar === '>=' ||
+      twoChar === '!=' ||
+      twoChar === '+=' ||
+      twoChar === '-=' ||
+      twoChar === '*=' ||
+      twoChar === '/=' ||
+      twoChar === '%=' ||
+      twoChar === '::'
+    ) {
+      tokens.push({ end: cursor + 2, kind: 'operator', start: cursor, text: twoChar });
+      cursor += 2;
+      continue;
+    }
+
+    // Operadores e pontuação de 1 caractere
+    if ('=<>+-*/%&|^~(),.;:'.includes(ch)) {
+      tokens.push({ end: cursor + 1, kind: 'operator', start: cursor, text: ch });
+      cursor += 1;
+      continue;
+    }
+
+    // Variáveis (@var, @@var) e tabelas temporárias (#tmp, ##tmp)
+    if (ch === '@' || ch === '#') {
+      const start = cursor;
+      cursor += 1;
+      if (sql[cursor] === ch) cursor += 1;
+      if (cursor < len && isWordStart(sql[cursor]!)) {
+        while (cursor < len && isWordPart(sql[cursor]!)) {
+          cursor += 1;
+        }
+        tokens.push({ end: cursor, kind: 'identifier', start, text: sql.slice(start, cursor) });
+        continue;
+      }
+      cursor = start + 1;
+      continue;
+    }
+
+    // Palavras, keywords, funções, tipos e identificadores compostos (schema.Tabela)
+    if (isWordStart(ch)) {
+      const start = cursor;
+      while (cursor < len && isWordPart(sql[cursor]!)) {
+        cursor += 1;
+      }
+      while (sql[cursor] === '.' && isWordStart(sql[cursor + 1] ?? '')) {
+        cursor += 1;
+        while (cursor < len && isWordPart(sql[cursor]!)) {
+          cursor += 1;
+        }
+      }
+      const text = sql.slice(start, cursor);
+      const kind = classifyWordToken(text, sql, cursor);
+      tokens.push({ end: cursor, kind, start, text });
+      continue;
+    }
+
+    cursor += 1;
   }
 
   return tokens;
 }
 
-function classifyToken(text: string, sql: string, end: number): TokenKind {
-  if (text.startsWith('--') || text.startsWith('/*')) return 'comment';
-  if (text.startsWith("'")) return 'string';
-  if (/^-?\d/.test(text)) return 'number';
-  if (/^(<>|<=|>=|!=|[=<>+\-*/%])$/.test(text)) return 'operator';
-  if (/^[()[\],.;]$/.test(text)) return 'operator';
-
+function classifyWordToken(text: string, sql: string, end: number): TokenKind {
   const normalized = text.toLowerCase();
+  const followedByParen = hasNextOpenParen(sql, end);
 
   if (normalized === 'nolock') return 'nolock';
+  if ((normalized === 'left' || normalized === 'right') && followedByParen) return 'function';
   if (TYPES.has(normalized)) return 'type';
   if (KEYWORDS.has(normalized)) return 'keyword';
-
-  const nextNonWhitespace = sql.slice(end).match(/^\s*\(/);
-
-  if (FUNCS.has(normalized) || nextNonWhitespace) return 'function';
+  if (FUNCS.has(normalized) || followedByParen) return 'function';
 
   return 'identifier';
 }

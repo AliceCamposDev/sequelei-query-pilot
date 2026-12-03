@@ -3,23 +3,29 @@ import { useEffect, useRef, useState } from 'react';
 import type { SaveQueryInput } from '../services/savedQueries';
 
 export interface SaveQueryDialogProps {
+  defaultDescription?: string | null;
+  defaultFolder?: string | null;
   defaultName: string;
   isOpen: boolean;
   onClose: () => void;
   onSave: (payload: SaveQueryInput) => Promise<void>;
+  savedQueryId?: string | undefined;
   sql: string;
 }
 
 export function SaveQueryDialog({
+  defaultDescription,
+  defaultFolder,
   defaultName,
   isOpen,
   onClose,
   onSave,
+  savedQueryId,
   sql,
 }: SaveQueryDialogProps) {
   const [name, setName] = useState(defaultName);
-  const [folder, setFolder] = useState('');
-  const [description, setDescription] = useState('');
+  const [folder, setFolder] = useState(defaultFolder ?? '');
+  const [description, setDescription] = useState(defaultDescription ?? '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -27,12 +33,12 @@ export function SaveQueryDialog({
   useEffect(() => {
     if (!isOpen) return;
     setName(defaultName);
-    setFolder('');
-    setDescription('');
+    setFolder(defaultFolder ?? '');
+    setDescription(defaultDescription ?? '');
     setError(null);
     setSaving(false);
     nameInputRef.current?.focus();
-  }, [defaultName, isOpen]);
+  }, [defaultDescription, defaultFolder, defaultName, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -48,8 +54,7 @@ export function SaveQueryDialog({
 
   if (!isOpen) return null;
 
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const persistQuery = async (asCopy: boolean) => {
     const trimmedName = name.trim();
     if (!trimmedName) {
       setError('Informe um nome para salvar a query.');
@@ -66,6 +71,7 @@ export function SaveQueryDialog({
       await onSave({
         ...(description.trim() ? { description: description.trim() } : {}),
         ...(folder.trim() ? { folder: folder.trim() } : {}),
+        ...(!asCopy && savedQueryId ? { id: savedQueryId } : {}),
         name: trimmedName,
         sql,
       });
@@ -75,6 +81,11 @@ export function SaveQueryDialog({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await persistQuery(false);
   };
 
   return (
@@ -150,8 +161,13 @@ export function SaveQueryDialog({
             <button type="button" onClick={onClose}>
               Cancelar
             </button>
+            {savedQueryId && (
+              <button type="button" disabled={saving} onClick={() => void persistQuery(true)}>
+                Salvar como cópia
+              </button>
+            )}
             <button type="submit" className="primary-btn" disabled={saving}>
-              {saving ? 'Salvando...' : 'Salvar query'}
+              {saving ? 'Salvando...' : savedQueryId ? 'Atualizar query' : 'Salvar query'}
             </button>
           </div>
         </form>

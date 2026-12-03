@@ -18,7 +18,11 @@ function neutralizeCsvFormula(value: string, isNumericCell: boolean): string {
   if (isNumericCell || value.length === 0) {
     return value;
   }
-  if (FORMULA_INJECTION_PREFIX.test(value) && !PURE_NUMERIC_LITERAL.test(value)) {
+  const leadingTrimmed = value.replace(/^[ \t\r\n\u00A0]+/, '');
+  if (
+    (FORMULA_INJECTION_PREFIX.test(value) || FORMULA_INJECTION_PREFIX.test(leadingTrimmed)) &&
+    !PURE_NUMERIC_LITERAL.test(value.trim())
+  ) {
     return `'${value}`;
   }
   return value;
@@ -87,7 +91,7 @@ export function exportToCsv(columns: readonly string[], rows: readonly SqlValueD
  */
 export function exportToJson(columns: readonly string[], rows: readonly SqlValueDto[][]): string {
   const records = rows.map((row) => {
-    const record: Record<string, boolean | number | string | null> = {};
+    const record = Object.create(null) as Record<string, boolean | number | string | null>;
     columns.forEach((column, index) => {
       record[column] = formatSqlValueForJson(row[index]);
     });

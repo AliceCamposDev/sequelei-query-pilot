@@ -33,18 +33,75 @@ import type { UnknownAction } from '@reduxjs/toolkit';
 
 export interface ObjectTreeProps {
   connectionId?: string;
+  defaultTop?: number;
   initialExpandedIds?: string[];
   initialNodes?: ExplorerNode[];
   loadChildren?: (node: ExplorerNode) => Promise<ExplorerNode[]>;
   metadataInvoker?: MetadataInvoker;
   onAskAi: (prompt: string) => void;
+  onGenerateScript?: (title: string, sql: string) => void;
+  onInsertColumn?: (columnExpr: string) => void;
   onSelectNode?: (node: ExplorerNode) => void;
   onSelectTop1000: (schema: string, table: string) => void;
 }
 
 interface SelectedTable {
+  columns: ExplorerNode[];
   schema: string;
   table: string;
+}
+
+interface SelectedColumn {
+  column: string;
+  dataType?: string;
+}
+
+function escapeBracketId(identifier: string): string {
+  return `[${identifier.replaceAll(']', ']]')}]`;
+}
+
+function buildCreateTableScript(
+  schema: string,
+  table: string,
+  columns: readonly ExplorerNode[],
+): string {
+  const fullBracketed = `${escapeBracketId(schema)}.${escapeBracketId(table)}`;
+  if (columns.length === 0) {
+    return [
+      `create table ${fullBracketed} (`,
+      '  [Id] int identity(1, 1) not null primary key,',
+      '  [Nome] nvarchar(200) not null,',
+      '  [CriadoEm] datetime2 not null default sysutcdatetime()',
+      ');',
+    ].join('\n');
+  }
+
+  const columnDefs = columns.map((col, index) => {
+    const comma = index < columns.length - 1 ? ',' : '';
+    const typeSpec = col.dataType?.trim() || 'nvarchar(255)';
+    const pkClause = col.isPrimaryKey ? ' not null primary key' : ' null';
+    return `  ${escapeBracketId(col.label)} ${typeSpec}${pkClause}${comma}`;
+  });
+
+  return [`create table ${fullBracketed} (`, ...columnDefs, ');'].join('\n');
+}
+
+function buildInsertScript(
+  schema: string,
+  table: string,
+  columns: readonly ExplorerNode[],
+): string {
+  const fullBracketed = `${escapeBracketId(schema)}.${escapeBracketId(table)}`;
+  const targetCols =
+    columns.length > 0
+      ? columns.map((col) => escapeBracketId(col.label))
+      : ['[Coluna1]', '[Coluna2]'];
+  const placeholders = targetCols.map((col) => `/* ${col} */ null`);
+
+  return [
+    `insert into ${fullBracketed} (${targetCols.join(', ')})`,
+    `values (${placeholders.join(', ')});`,
+  ].join('\n');
 }
 
 interface VisibleTreeItem {
@@ -144,11 +201,14 @@ function useExplorerState(initialNodes?: ExplorerNode[], initialExpandedIds?: st
 
 export function ObjectTree({
   connectionId,
+  defaultTop = 1000,
   initialExpandedIds,
   initialNodes,
   loadChildren,
   metadataInvoker,
   onAskAi,
+  onGenerateScript,
+  onInsertColumn,
   onSelectNode,
   onSelectTop1000,
 }: ObjectTreeProps) {
@@ -157,10 +217,12 @@ export function ObjectTree({
   const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const [contextMenu, setContextMenu] = useState<{
+    column: SelectedColumn | null;
     isOpen: boolean;
     position: { x: number; y: number };
     table: SelectedTable | null;
   }>({
+    column: null,
     isOpen: false,
     position: { x: 0, y: 0 },
     table: null,
@@ -272,13 +334,30 @@ export function ObjectTree({
   };
 
   const handleContextMenu = (event: React.MouseEvent, node: ExplorerNode) => {
-    if (node.kind !== 'table') return;
-    event.preventDefault();
-    setContextMenu({
-      isOpen: true,
-      position: { x: event.clientX, y: event.clientY },
-      table: { schema: node.schema ?? 'dbo', table: node.label },
-    });
+    if (node.kind === 'table' || node.kind === 'view') {
+      event.preventDefault();
+      const columns = (node.children ?? []).filter((child) => child.kind === 'column');
+      setContextMenu({
+        column: null,
+        isOpen: true,
+        position: { x: event.clientX, y: event.clientY },
+        table: { columns, schema: node.schema ?? 'dbo', table: node.label },
+      });
+      return;
+    }
+
+    if (node.kind === 'column') {
+      event.preventDefault();
+      setContextMenu({
+        column: {
+          column: node.label,
+          ...(node.dataType ? { dataType: node.dataType } : {}),
+        },
+        isOpen: true,
+        position: { x: event.clientX, y: event.clientY },
+        table: null,
+      });
+    }
   };
 
   const closeMenu = () => {
@@ -286,27 +365,55 @@ export function ObjectTree({
   };
 
   const getMenuItems = (): ContextMenuItem[] => {
+    if (contextMenu.column) {
+      const { column } = contextMenu.column;
+      const bracketedCol = escapeBracketId(column);
+      return [
+        {
+          action: () => {
+            void navigator.clipboard?.writeText(bracketedCol);
+          },
+          id: 'copy-column-name',
+          label: 'Copiar nome da coluna',
+        },
+        {
+          action: () => {
+            onInsertColumn?.(bracketedCol);
+          },
+          id: 'insert-column',
+          label: 'Inserir coluna no editor',
+        },
+        {
+          action: () => {
+            dispatch(setFilter(column));
+          },
+          id: 'filter-by-column',
+          label: 'Filtrar objetos por esta coluna',
+        },
+      ];
+    }
+
     if (!contextMenu.table) return [];
-    const { schema, table } = contextMenu.table;
+    const { columns, schema, table } = contextMenu.table;
     const fullName = `${schema}.${table}`;
-    const bracketedName = `[${schema}].[${table}]`;
+    const bracketedName = `${escapeBracketId(schema)}.${escapeBracketId(table)}`;
 
     return [
       {
         action: () => onSelectTop1000(schema, table),
         id: 'select-top-1000',
-        label: 'select top 1000 *',
+        label: `select top ${defaultTop} *`,
       },
       {
         action: () => {
-          // Placeholder para RF-EX-03: Gerar script CREATE TABLE
+          onGenerateScript?.(`CREATE ${fullName}`, buildCreateTableScript(schema, table, columns));
         },
         id: 'create-script',
         label: 'Gerar script CREATE TABLE',
       },
       {
         action: () => {
-          // Placeholder para RF-EX-03: Gerar script INSERT
+          onGenerateScript?.(`INSERT ${fullName}`, buildInsertScript(schema, table, columns));
         },
         id: 'insert-script',
         label: 'Gerar script INSERT',
@@ -367,7 +474,13 @@ export function ObjectTree({
         items={getMenuItems()}
         onClose={closeMenu}
         position={contextMenu.position}
-        title={contextMenu.table ? `Menu de ${contextMenu.table.table}` : undefined}
+        title={
+          contextMenu.table
+            ? `Menu de ${contextMenu.table.table}`
+            : contextMenu.column
+              ? `Menu de ${contextMenu.column.column}`
+              : undefined
+        }
       />
     </div>
   );

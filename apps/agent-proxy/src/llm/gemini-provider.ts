@@ -45,6 +45,8 @@ function extractGeminiText(payload: GeminiResponsePayload): string {
   return parts.map((part) => part.text ?? '').join('');
 }
 
+const MAX_SSE_BUFFER_CHARS = 256 * 1024;
+
 export class GeminiLlmProvider implements LlmProvider {
   readonly complexModel: string;
   readonly defaultModel: string;
@@ -117,24 +119,20 @@ export class GeminiLlmProvider implements LlmProvider {
           'x-goog-api-key': this.apiKey,
         },
         method: 'POST',
+        redirect: 'error',
         ...(signal ? { signal } : {}),
       });
-    } catch (err) {
+    } catch {
       if (signal?.aborted) {
         throw new LlmProviderError('Requisição ao Gemini cancelada ou expirada.', 'TIMEOUT', 504);
       }
-      throw new LlmProviderError(
-        `Falha de rede ao contatar Gemini API: ${err instanceof Error ? err.message : String(err)}`,
-        'NETWORK',
-        502,
-      );
+      throw new LlmProviderError('Falha de rede ao contatar Gemini API.', 'NETWORK', 502);
     }
 
     const body = (await response.json().catch(() => ({}))) as GeminiResponsePayload;
     if (!response.ok) {
-      const safeDetail = body.error?.message ?? `HTTP ${response.status}`;
       throw new LlmProviderError(
-        `Erro na Gemini API: ${safeDetail}`,
+        `Erro na Gemini API: HTTP ${response.status}`,
         response.status === 401 || response.status === 403 ? 'AUTH' : 'UPSTREAM',
         response.status >= 400 && response.status < 600 ? response.status : 502,
       );
@@ -171,24 +169,22 @@ export class GeminiLlmProvider implements LlmProvider {
           'x-goog-api-key': this.apiKey,
         },
         method: 'POST',
+        redirect: 'error',
         ...(signal ? { signal } : {}),
       });
-    } catch (err) {
+    } catch {
       if (signal?.aborted) {
         throw new LlmProviderError('Stream do Gemini cancelado ou expirado.', 'TIMEOUT', 504);
       }
-      throw new LlmProviderError(
-        `Falha de rede ao iniciar stream na Gemini API: ${err instanceof Error ? err.message : String(err)}`,
-        'NETWORK',
-        502,
-      );
+      throw new LlmProviderError('Falha de rede ao iniciar stream na Gemini API.', 'NETWORK', 502);
     }
 
     if (!response.ok || !response.body) {
-      const errorBody = (await response.json().catch(() => ({}))) as GeminiResponsePayload;
+      await response.body?.cancel().catch(() => undefined);
+      const errorCode = response.status === 401 || response.status === 403 ? 'AUTH' : 'UPSTREAM';
       throw new LlmProviderError(
-        `Erro no stream da Gemini API: ${errorBody.error?.message ?? `HTTP ${response.status}`}`,
-        'UPSTREAM',
+        `Erro no stream da Gemini API: HTTP ${response.status}`,
+        errorCode,
         response.status >= 400 && response.status < 600 ? response.status : 502,
       );
     }
@@ -196,6 +192,30 @@ export class GeminiLlmProvider implements LlmProvider {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let completed = false;
+
+    const parseLine = (rawLine: string): LlmStreamChunk | null => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return null;
+      const jsonPart = line.slice(5).trim();
+      if (!jsonPart || jsonPart === '[DONE]') return null;
+
+      let parsed: GeminiResponsePayload;
+      try {
+        parsed = JSON.parse(jsonPart) as GeminiResponsePayload;
+      } catch {
+        throw new LlmProviderError(
+          'Evento SSE malformado recebido da Gemini API.',
+          'UPSTREAM',
+          502,
+        );
+      }
+      if (parsed.error?.message) {
+        throw new LlmProviderError('Erro durante o stream da Gemini API.', 'UPSTREAM', 502);
+      }
+      const text = extractGeminiText(parsed);
+      return text ? { done: false, model, provider: this.name, text } : null;
+    };
 
     try {
       while (true) {
@@ -203,23 +223,30 @@ export class GeminiLlmProvider implements LlmProvider {
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+          throw new LlmProviderError('Buffer SSE excedeu o limite de segurança.', 'UPSTREAM', 502);
+        }
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const jsonPart = line.slice(5).trim();
-          if (!jsonPart || jsonPart === '[DONE]') continue;
-
-          const parsed = JSON.parse(jsonPart) as GeminiResponsePayload;
-          const text = extractGeminiText(parsed);
-          if (text) {
-            yield { done: false, model, provider: this.name, text };
-          }
+          const chunk = parseLine(rawLine);
+          if (chunk) yield chunk;
         }
       }
+
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          const chunk = parseLine(rawLine);
+          if (chunk) yield chunk;
+        }
+      }
+      completed = true;
     } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
 

@@ -3,13 +3,16 @@ import { describe, expect, it } from 'vitest';
 import {
   appendAgentDelta,
   chatReducer,
+  clearChatError,
   clearChatMessages,
   completeAgentTurn,
   defaultChatState,
   extractSqlBlocks,
   failAgentTurn,
+  hydrateChatHistory,
   setAgentReconnecting,
   setAgentTask,
+  setMessageFeedback,
   startAgentTurn,
 } from './chatSlice';
 
@@ -92,5 +95,58 @@ describe('chatSlice e extração de blocos SQL', () => {
 
     state = chatReducer(state, clearChatMessages());
     expect(state.messages).toHaveLength(0);
+    expect(state.error).toBeNull();
+    expect(state.errorKind).toBeNull();
+  });
+
+  it('suporta feedback 👍/👎, hidratação do histórico e estados de erro tipados (Dia 78–79 e 83)', () => {
+    let state = chatReducer(
+      defaultChatState,
+      hydrateChatHistory([
+        {
+          id: 'hist-1',
+          role: 'assistant',
+          sqlBlocks: [],
+          text: 'Consulta:\n```sql\nselect 1;\n```',
+          timestamp: '09:00:00',
+        },
+      ]),
+    );
+
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]?.sqlBlocks).toEqual(['select 1;']);
+
+    state = chatReducer(state, setMessageFeedback({ id: 'hist-1', rating: 'up' }));
+    expect(state.messages[0]?.feedback).toBe('up');
+
+    state = chatReducer(state, setMessageFeedback({ id: 'hist-1', rating: 'down' }));
+    expect(state.messages[0]?.feedback).toBe('down');
+
+    state = chatReducer(state, setMessageFeedback({ id: 'hist-1', rating: null }));
+    expect(state.messages[0]?.feedback).toBeUndefined();
+
+    state = chatReducer(
+      state,
+      startAgentTurn({
+        assistantMessageId: 'a-err',
+        requestId: 'req-err',
+        userMessageId: 'u-err',
+        userText: 'teste erro',
+      }),
+    );
+    state = chatReducer(
+      state,
+      failAgentTurn({
+        error: 'Rate limit atingido',
+        errorKind: 'rate_limit',
+        requestId: 'req-err',
+      }),
+    );
+    expect(state.error).toBe('Rate limit atingido');
+    expect(state.errorKind).toBe('rate_limit');
+
+    state = chatReducer(state, clearChatError());
+    expect(state.error).toBeNull();
+    expect(state.errorKind).toBeNull();
   });
 });

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 export const DEFAULT_RATE_LIMIT_MAX = 30;
@@ -86,8 +86,14 @@ export function validateServerTlsPolicy(config: {
   );
 }
 
+function sha256Digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
 /**
  * Comparação timing-safe de Bearer token contra a lista de tokens autorizados.
+ * Utiliza digest SHA-256 de tamanho fixo e percorre todos os tokens sem saída antecipada
+ * para evitar oráculo de tamanho ou posição.
  */
 export function authenticateBearerToken(
   authorizationHeader: string | undefined,
@@ -103,15 +109,16 @@ export function authenticateBearerToken(
     return null;
   }
 
-  const candidateBuf = Buffer.from(candidate, 'utf8');
+  const candidateDigest = sha256Digest(candidate);
+  let matchedToken: string | null = null;
   for (const token of validTokens) {
-    const tokenBuf = Buffer.from(token, 'utf8');
-    if (candidateBuf.length === tokenBuf.length && timingSafeEqual(candidateBuf, tokenBuf)) {
-      return token;
+    const tokenDigest = sha256Digest(token);
+    if (timingSafeEqual(candidateDigest, tokenDigest) && matchedToken === null) {
+      matchedToken = token;
     }
   }
 
-  return null;
+  return matchedToken;
 }
 
 /**
@@ -213,6 +220,12 @@ export class DailyBudgetTracker {
     return Math.max(1, Math.ceil((nextMidnight - now) / 1000));
   }
 
+  getRemainingTokens(): number {
+    const now = this.nowFn();
+    this.rollDayIfNeeded(now);
+    return Math.max(0, this.maxDailyTokens - this.tokensUsed);
+  }
+
   reserve(estimatedInputTokens: number): DailyBudgetCheckResult {
     const now = this.nowFn();
     this.rollDayIfNeeded(now);
@@ -257,6 +270,17 @@ export class DailyBudgetTracker {
       this.tokensUsed += Math.ceil(tokens);
     }
   }
+
+  refund(tokensToRefund: number, refundRequest = false): void {
+    const now = this.nowFn();
+    this.rollDayIfNeeded(now);
+    if (tokensToRefund > 0 && Number.isFinite(tokensToRefund)) {
+      this.tokensUsed = Math.max(0, this.tokensUsed - Math.floor(tokensToRefund));
+    }
+    if (refundRequest) {
+      this.requestsUsed = Math.max(0, this.requestsUsed - 1);
+    }
+  }
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -270,7 +294,10 @@ export function loadSecurityConfigFromEnv(
 ): AgentProxySecurityConfig {
   const host = (env.AGENT_PROXY_HOST ?? '127.0.0.1').trim();
   const port = parsePositiveInt(env.AGENT_PROXY_PORT, 8787);
-  const rawTokens = env.AGENT_PROXY_TOKENS ?? env.AGENT_PROXY_API_TOKEN ?? '';
+  const rawTokens =
+    (env.AGENT_PROXY_TOKENS?.trim() ? env.AGENT_PROXY_TOKENS : undefined) ??
+    env.AGENT_PROXY_API_TOKEN ??
+    '';
   const validTokens = rawTokens
     .split(',')
     .map((item) => item.trim())
@@ -292,6 +319,9 @@ export function loadSecurityConfigFromEnv(
 
   const certPath = env.TLS_CERT_PATH?.trim();
   const keyPath = env.TLS_KEY_PATH?.trim();
+  if ((certPath && !keyPath) || (!certPath && keyPath)) {
+    throw new Error('Configuração TLS parcial: defina ambos TLS_CERT_PATH e TLS_KEY_PATH.');
+  }
   const tls =
     certPath && keyPath
       ? {

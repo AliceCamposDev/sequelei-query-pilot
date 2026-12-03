@@ -2,5 +2,5 @@
   "identifier": "default",
   "description": "Permissões padrão para a janela principal do Sequelei QueryPilot",
   "windows": ["main"],
-  "permissions": ["core:default", "core:event:default"]
+  "permissions": ["core:default"]
 }

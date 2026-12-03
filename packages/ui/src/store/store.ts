@@ -19,7 +19,10 @@ export const store = configureStore({
     tabs: tabsReducer,
   },
   middleware: (getDefaultMiddleware) =>
-    getDefaultMiddleware().concat(createPreferencesSync(), createTabsSync()),
+    getDefaultMiddleware().concat(
+      createPreferencesSync(),
+      createTabsSync(undefined, { debounceMs: 250 }),
+    ),
 });
 
 export type RootState = ReturnType<typeof store.getState>;

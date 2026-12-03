@@ -16,8 +16,15 @@ const PERSISTED_TAB_ACTIONS = new Set([
   'tabs/addTab',
   'tabs/closeTab',
   'tabs/cycleTab',
+  'tabs/markTabSaved',
   'tabs/newTab',
   'tabs/setActiveTab',
+  'tabs/updateTabCursor',
+  'tabs/updateTabScroll',
+  'tabs/updateTabSql',
+]);
+
+const HIGH_FREQUENCY_TAB_ACTIONS = new Set([
   'tabs/updateTabCursor',
   'tabs/updateTabScroll',
   'tabs/updateTabSql',
@@ -54,6 +61,9 @@ export function parsePersistedAppState(raw: unknown): PersistedAppState {
     const tab: QueryTab = {
       dirty: Boolean(record.dirty),
       id: record.id,
+      ...(typeof record.savedQueryId === 'string' && record.savedQueryId.trim()
+        ? { savedQueryId: record.savedQueryId.trim() }
+        : {}),
       sql: record.sql,
       title: record.title,
     };
@@ -126,12 +136,10 @@ export async function loadAppState(
   if (isTauriEnvironment(invoke)) {
     try {
       const fromTauri = await invoke('load_app_state');
-      const parsed = parsePersistedAppState(fromTauri);
-      if (parsed.tabs.length > 0) {
-        return parsed;
-      }
+      return parsePersistedAppState(fromTauri);
     } catch {
-      // Em caso de falha/corrupção no backend, tenta fallback ou inicia vazio sem quebrar
+      // Dentro do Tauri nunca faz fallback para localStorage para evitar restaurar estado obsoleto ou vazado
+      return { activeTabId: null, tabs: [] };
     }
   }
 
@@ -148,7 +156,11 @@ export async function loadAppState(
 
 export function createTabsSync(
   invoke: AppStateInvoker = defaultAppStateInvoker,
+  options: { debounceMs?: number } = {},
 ): Middleware<unknown, TabsRootState> {
+  const debounceMs = Math.max(0, options.debounceMs ?? 0);
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+
   return (store) => (next) => (action) => {
     const result = next(action);
     const actionType =
@@ -157,7 +169,19 @@ export function createTabsSync(
         : undefined;
 
     if (actionType && PERSISTED_TAB_ACTIONS.has(actionType)) {
-      void saveAppState(store.getState().tabs, invoke);
+      if (debounceMs > 0 && HIGH_FREQUENCY_TAB_ACTIONS.has(actionType)) {
+        if (pendingTimer) clearTimeout(pendingTimer);
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null;
+          void saveAppState(store.getState().tabs, invoke);
+        }, debounceMs);
+      } else {
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          pendingTimer = null;
+        }
+        void saveAppState(store.getState().tabs, invoke);
+      }
     }
 
     return result;

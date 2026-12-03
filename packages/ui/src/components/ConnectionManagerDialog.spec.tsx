@@ -183,4 +183,41 @@ describe('ConnectionManagerDialog', () => {
       expect(onCreateProdDb).toHaveBeenCalledWith('conn-prod-1', 'NovoBancoProd', true);
     });
   });
+
+  it('exige confirmação antes de excluir conexão e desabilita TrustServerCertificate ao selecionar production', async () => {
+    const onDeleteConnection = vi.fn(async () => undefined);
+
+    render(
+      <ConnectionManagerDialog
+        activeConnectionId="conn-local-1"
+        connections={[SAMPLE_CONNECTION]}
+        error={null}
+        isOpen
+        loading={false}
+        onClose={vi.fn()}
+        onCreateConnection={vi.fn()}
+        onCreateDatabase={vi.fn()}
+        onDeleteConnection={onDeleteConnection}
+        onSelectConnection={vi.fn()}
+        onTestConnection={vi.fn()}
+      />,
+    );
+
+    // Excluir exige confirmação inline antes de acionar onDeleteConnection
+    fireEvent.click(screen.getByRole('button', { name: 'Excluir' }));
+    expect(onDeleteConnection).not.toHaveBeenCalled();
+    expect(screen.getByRole('alertdialog')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar exclusão' }));
+    await waitFor(() => {
+      expect(onDeleteConnection).toHaveBeenCalledWith('conn-local-1');
+    });
+
+    // Alternar Ambiente para production desmarca TrustServerCertificate automaticamente
+    const trustCheckbox = screen.getByLabelText(/Confiar no certificado/i) as HTMLInputElement;
+    expect(trustCheckbox.checked).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Ambiente'), { target: { value: 'production' } });
+    expect(trustCheckbox.checked).toBe(false);
+  });
 });

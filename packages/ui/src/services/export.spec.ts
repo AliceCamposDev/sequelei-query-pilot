@@ -118,4 +118,21 @@ describe('serviço de exportação (CSV, JSON e logs)', () => {
       '"\'=CMD(""calc"")",-42,\'-1+1,\'+SUM(A1:A2),"\'@SUM(1,2)",\'\t=1+1,-15.5\r\n',
     );
   });
+
+  it('neutraliza fórmulas com espaços/quebras iniciais no CSV e impede prototype pollution (__proto__) no JSON', () => {
+    const csv = exportToCsv(['Col'], [[{ type: 'Text', value: '   =1+1' }]]);
+    expect(csv).toContain("'   =1+1\r\n");
+
+    const json = exportToJson(
+      ['__proto__', 'id'],
+      [
+        [
+          { type: 'Text', value: 'valor-seguro' },
+          { type: 'Int', value: 7 },
+        ],
+      ],
+    );
+    expect(json).toContain('"__proto__": "valor-seguro"');
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });

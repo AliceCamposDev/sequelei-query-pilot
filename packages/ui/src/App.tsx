@@ -1,11 +1,14 @@
+import { formatSQL, type SchemaContext, type SchemaTable } from '@sequelei/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ChatPanel } from './components/ChatPanel';
 import { ConnectionManagerDialog } from './components/ConnectionManagerDialog';
+import { QueryVersionsDialog } from './components/QueryVersionsDialog';
 import { SaveQueryDialog } from './components/SaveQueryDialog';
+import { Settings } from './components/Settings';
 import { ExecutionOutput } from './editor/ExecutionOutput';
-import { RunButton } from './editor/RunButton';
+import { RunButton, type ExternalRunRequest } from './editor/RunButton';
 import { SqlEditor } from './editor/SqlEditor';
 import { TabBar } from './editor/TabBar';
 import { ObjectTree } from './explorer/ObjectTree';
@@ -18,21 +21,40 @@ import {
 } from './services/metadata';
 import {
   deleteSavedQueryCommand,
+  duplicateSavedQueryCommand,
   listSavedQueriesCommand,
+  listSavedQueryVersionsCommand,
+  moveSavedQueryFolderCommand,
+  renameSavedQueryCommand,
+  restoreSavedQueryVersionCommand,
   saveQueryCommand,
 } from './services/savedQueries';
 import { resetExplorer, setExplorerError, setNodes } from './store/explorerSlice';
-import { setTheme } from './store/preferencesSlice';
-import { removeSavedQuery, setSavedQueries, upsertSavedQuery } from './store/savedQueriesSlice';
-import { closeTab, hydrateTabs, newTab, setActiveTab, updateTabSql } from './store/tabsSlice';
+import { hydratePreferences, setTheme } from './store/preferencesSlice';
+import { loadPreferences } from './store/preferencesSync';
+import {
+  removeSavedQuery,
+  setQueryVersions,
+  setSavedQueries,
+  upsertSavedQuery,
+} from './store/savedQueriesSlice';
+import {
+  closeTab,
+  hydrateTabs,
+  markTabSaved,
+  newTab,
+  setActiveTab,
+  updateTabCursor,
+  updateTabScroll,
+  updateTabSql,
+} from './store/tabsSlice';
 import { loadAppState } from './store/tabsSync';
 import { usePreference } from './store/usePreference';
 
 import type { ConnectionSummary } from './services/connections';
-import type { SavedQueryDto, SaveQueryInput } from './services/savedQueries';
+import type { SavedQueryDto, SavedQueryVersionDto, SaveQueryInput } from './services/savedQueries';
 import type { ExplorerNode } from './store/explorerSlice';
 import type { AppDispatch, RootState } from './store/store';
-import type { SchemaContext, SchemaTable } from '@sequelei/core';
 
 function extractSchemaFromExplorerNodes(nodes: readonly ExplorerNode[]): SchemaContext {
   const tables: SchemaTable[] = [];
@@ -68,6 +90,42 @@ function extractSchemaFromExplorerNodes(nodes: readonly ExplorerNode[]): SchemaC
     ...(databaseName ? { database: databaseName } : {}),
     tables,
   };
+}
+
+function findSelectedTableInExplorer(
+  nodes: readonly ExplorerNode[],
+  selectedId: string | null,
+): string | undefined {
+  if (!selectedId) return undefined;
+
+  const search = (items: readonly ExplorerNode[], currentTable?: string): string | undefined => {
+    for (const node of items) {
+      const nodeTable =
+        node.kind === 'table' || node.kind === 'view'
+          ? node.schema
+            ? `${node.schema}.${node.label}`
+            : node.label
+          : currentTable;
+
+      if (node.id === selectedId) {
+        if (node.kind === 'table' || node.kind === 'view') {
+          return nodeTable;
+        }
+        if (node.kind === 'column') {
+          return currentTable;
+        }
+        return undefined;
+      }
+
+      if (node.children && node.children.length > 0) {
+        const found = search(node.children, nodeTable);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+
+  return search(nodes);
 }
 
 type TauriInvoke = <T>(command: string, payload?: unknown) => Promise<T>;
@@ -107,14 +165,27 @@ export function App() {
   const [selectedSql, setSelectedSql] = useState('');
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [versionsQuery, setVersionsQuery] = useState<SavedQueryDto | null>(null);
+  const [versionsLoading, setVersionsLoading] = useState(false);
   const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
   const [chatMessage, setChatMessage] = useState('');
+  const [externalRunRequest, setExternalRunRequest] = useState<ExternalRunRequest | null>(null);
+  const externalRunSeqRef = useRef(0);
   const dispatch = useDispatch<AppDispatch>();
   const theme = usePreference('theme');
+  const defaultTop = usePreference('defaultTop');
+  const lowercaseKeywords = usePreference('lowercaseKeywords');
   const execution = useSelector((state: RootState) => state.execution);
   const explorerNodes = useSelector((state: RootState) => state.explorer.nodes);
+  const selectedExplorerId = useSelector((state: RootState) => state.explorer.selectedId);
   const savedQueries = useSelector((state: RootState) => state.savedQueries.items);
+  const versionsByQueryId = useSelector((state: RootState) => state.savedQueries.versionsByQueryId);
   const chatSchema = useMemo(() => extractSchemaFromExplorerNodes(explorerNodes), [explorerNodes]);
+  const selectedExplorerTable = useMemo(
+    () => findSelectedTableInExplorer(explorerNodes, selectedExplorerId),
+    [explorerNodes, selectedExplorerId],
+  );
   const { activeTabId, tabs } = useSelector((state: RootState) => state.tabs);
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0]!;
   const {
@@ -209,15 +280,45 @@ export function App() {
   }, [dispatch]);
 
   useEffect(() => {
+    let active = true;
+    void loadPreferences()
+      .then((prefs) => {
+        if (active && Object.keys(prefs).length > 0) {
+          dispatch(hydratePreferences(prefs));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [dispatch]);
+
+  const handleFormatActiveSql = useCallback(() => {
+    if (!activeTab.sql.trim()) return;
+    const formatted = formatSQL(activeTab.sql, { lowercaseKeywords });
+    dispatch(updateTabSql({ id: activeTab.id, sql: formatted }));
+  }, [activeTab.id, activeTab.sql, dispatch, lowercaseKeywords]);
+
+  useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
         setSaveDialogOpen(true);
+      } else if ((event.ctrlKey || event.metaKey) && event.key === ',') {
+        event.preventDefault();
+        setSettingsOpen(true);
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        event.shiftKey &&
+        event.key.toLowerCase() === 'f'
+      ) {
+        event.preventDefault();
+        handleFormatActiveSql();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [handleFormatActiveSql]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -291,7 +392,7 @@ export function App() {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [leftWidth, resultsHeight, rightWidth]);
+  }, []);
 
   const startResize = (side: 'left' | 'right', event: React.PointerEvent<HTMLButtonElement>) => {
     dragState.current = {
@@ -323,13 +424,29 @@ export function App() {
     setResultsHeight((value) => Math.max(110, Math.min(maxHeight, value + delta)));
   };
 
+  const formatIdentifier = (identifier: string) =>
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)
+      ? identifier
+      : `[${identifier.replaceAll(']', ']]')}]`;
+
   const handleSelectTop1000 = (schema: string, table: string) => {
+    const qualified = `${formatIdentifier(schema)}.${formatIdentifier(table)}`;
     dispatch(
       newTab({
-        sql: `select top 1000 *\nfrom ${schema}.${table} with (nolock);`,
+        sql: `select top ${defaultTop} *\nfrom ${qualified} with (nolock);`,
         title: `${schema}.${table}`,
       }),
     );
+  };
+
+  const handleGenerateScript = (title: string, sql: string) => {
+    dispatch(newTab({ sql, title }));
+  };
+
+  const handleInsertColumn = (columnExpr: string) => {
+    const trimmed = activeTab.sql.trimEnd();
+    const nextSql = trimmed ? `${trimmed} ${columnExpr}` : columnExpr;
+    dispatch(updateTabSql({ id: activeTab.id, sql: nextSql }));
   };
 
   const handleAskAi = (prompt: string) => {
@@ -360,12 +477,20 @@ export function App() {
   const handleSaveQuery = async (payload: SaveQueryInput) => {
     const saved = await saveQueryCommand(payload);
     dispatch(upsertSavedQuery(saved));
+    dispatch(
+      markTabSaved({
+        id: activeTab.id,
+        savedQueryId: saved.id,
+        ...(activeTab.savedQueryId === saved.id ? { title: saved.name } : {}),
+      }),
+    );
   };
 
   const handleOpenSavedQuery = (query: SavedQueryDto) => {
     dispatch(
       newTab({
         id: `saved-${query.id}-${Date.now()}`,
+        savedQueryId: query.id,
         sql: query.sql,
         title: query.name,
       }),
@@ -373,8 +498,74 @@ export function App() {
   };
 
   const handleDeleteSavedQuery = async (id: string) => {
-    await deleteSavedQueryCommand(id);
-    dispatch(removeSavedQuery(id));
+    try {
+      await deleteSavedQueryCommand(id);
+      dispatch(removeSavedQuery(id));
+    } catch (err) {
+      dispatch(setExplorerError(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const handleRenameSavedQuery = async (query: SavedQueryDto, newName: string) => {
+    try {
+      const updated = await renameSavedQueryCommand(query, newName);
+      dispatch(upsertSavedQuery(updated));
+    } catch (err) {
+      dispatch(setExplorerError(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const handleDuplicateSavedQuery = async (query: SavedQueryDto) => {
+    try {
+      const duplicated = await duplicateSavedQueryCommand(query);
+      dispatch(upsertSavedQuery(duplicated));
+    } catch (err) {
+      dispatch(setExplorerError(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const handleMoveSavedQuery = async (query: SavedQueryDto, newFolder: string | null) => {
+    try {
+      const moved = await moveSavedQueryFolderCommand(query, newFolder);
+      dispatch(upsertSavedQuery(moved));
+    } catch (err) {
+      dispatch(setExplorerError(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const handleOpenQueryVersions = async (query: SavedQueryDto) => {
+    setVersionsQuery(query);
+    setVersionsLoading(true);
+    try {
+      const versions = await listSavedQueryVersionsCommand(query.id);
+      dispatch(setQueryVersions({ id: query.id, versions }));
+    } catch (err) {
+      dispatch(setExplorerError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+
+  const handleRestoreQueryVersion = async (query: SavedQueryDto, version: SavedQueryVersionDto) => {
+    const restored = await restoreSavedQueryVersionCommand(query, version);
+    dispatch(upsertSavedQuery(restored));
+    const linkedTab = tabs.find((tab) => tab.savedQueryId === restored.id);
+    if (linkedTab) {
+      dispatch(updateTabSql({ id: linkedTab.id, sql: restored.sql }));
+      dispatch(markTabSaved({ id: linkedTab.id, savedQueryId: restored.id, title: restored.name }));
+      dispatch(setActiveTab(linkedTab.id));
+    } else {
+      dispatch(
+        newTab({
+          savedQueryId: restored.id,
+          sql: restored.sql,
+          title: restored.name,
+        }),
+      );
+    }
+    const versions = await listSavedQueryVersionsCommand(restored.id);
+    dispatch(setQueryVersions({ id: restored.id, versions }));
+    setVersionsQuery(restored);
   };
 
   const isProduction = activeConnection?.environment === 'production';
@@ -420,6 +611,9 @@ export function App() {
           <button type="button" onClick={() => setConnectionsOpen(true)}>
             Conexões
           </button>
+          <button type="button" onClick={() => setSettingsOpen(true)}>
+            Configurações
+          </button>
           <button
             type="button"
             onClick={() => dispatch(setTheme(theme === 'dark' ? 'light' : 'dark'))}
@@ -455,7 +649,10 @@ export function App() {
           />
           <ObjectTree
             {...(activeConnection ? { connectionId: activeConnection.id } : {})}
+            defaultTop={defaultTop}
             onAskAi={handleAskAi}
+            onGenerateScript={handleGenerateScript}
+            onInsertColumn={handleInsertColumn}
             onSelectTop1000={handleSelectTop1000}
           />
           <SavedQueriesList
@@ -463,7 +660,19 @@ export function App() {
             onDeleteQuery={(id) => {
               void handleDeleteSavedQuery(id);
             }}
+            onDuplicateQuery={(query) => {
+              void handleDuplicateSavedQuery(query);
+            }}
+            onMoveQuery={(query, folder) => {
+              void handleMoveSavedQuery(query, folder);
+            }}
             onOpenQuery={handleOpenSavedQuery}
+            onOpenVersions={(query) => {
+              void handleOpenQueryVersions(query);
+            }}
+            onRenameQuery={(query, newName) => {
+              void handleRenameSavedQuery(query, newName);
+            }}
             onRequestSave={() => setSaveDialogOpen(true)}
           />
         </aside>
@@ -487,12 +696,23 @@ export function App() {
             eyebrow={activeTab.title.toUpperCase()}
             title={activeTab.title}
             actionNode={
-              <RunButton
-                {...(activeConnection ? { connectionId: activeConnection.id } : {})}
-                environment={activeConnection?.environment ?? 'dev'}
-                selectedSql={selectedSql}
-                sql={activeTab.sql}
-              />
+              <div className="editor-header-actions">
+                <button
+                  type="button"
+                  title="Formatar SQL (Ctrl+Shift+F)"
+                  onClick={handleFormatActiveSql}
+                >
+                  Formatar
+                </button>
+                <RunButton
+                  {...(activeConnection ? { connectionId: activeConnection.id } : {})}
+                  environment={activeConnection?.environment ?? 'dev'}
+                  externalRunRequest={externalRunRequest}
+                  onExternalRunHandled={() => setExternalRunRequest(null)}
+                  selectedSql={selectedSql}
+                  sql={activeTab.sql}
+                />
+              </div>
             }
           />
           <TabBar
@@ -504,8 +724,14 @@ export function App() {
           />
           <div className="editor-container">
             <SqlEditor
+              {...(activeTab.cursor ? { cursor: activeTab.cursor } : {})}
               onChange={(sql) => dispatch(updateTabSql({ id: activeTab.id, sql }))}
+              onCursorChange={(cursor) => dispatch(updateTabCursor({ cursor, id: activeTab.id }))}
+              onFormatRequest={handleFormatActiveSql}
+              onScrollChange={(scroll) => dispatch(updateTabScroll({ id: activeTab.id, scroll }))}
               onSelectionChange={setSelectedSql}
+              {...(activeTab.scroll ? { scroll: activeTab.scroll } : {})}
+              tabId={activeTab.id}
               theme={theme}
               value={activeTab.sql}
             />
@@ -526,7 +752,9 @@ export function App() {
                 ? `${activeConnection.host}:${activeConnection.port}`
                 : 'SQL Server 2016+'}
             </span>
-            <span>Ln 1, Col 1</span>
+            <span>
+              Ln {activeTab.cursor?.lineNumber ?? 1}, Col {activeTab.cursor?.column ?? 1}
+            </span>
           </div>
         </main>
 
@@ -540,16 +768,19 @@ export function App() {
         <ChatPanel
           activeSql={activeTab.sql}
           draftMessage={chatMessage}
+          onApplySql={(sql) => {
+            dispatch(updateTabSql({ id: activeTab.id, sql }));
+            setSelectedSql('');
+          }}
           onClearDraft={() => setChatMessage('')}
-          onInsertSql={(sql) =>
-            dispatch(
-              newTab({
-                sql,
-                title: 'Consulta IA',
-              }),
-            )
-          }
+          onExecuteSql={(sql) => {
+            dispatch(updateTabSql({ id: activeTab.id, sql }));
+            setSelectedSql('');
+            externalRunSeqRef.current += 1;
+            setExternalRunRequest({ id: externalRunSeqRef.current, sql });
+          }}
           schema={chatSchema}
+          {...(selectedExplorerTable ? { selectedTable: selectedExplorerTable } : {})}
         />
       </div>
 
@@ -590,12 +821,34 @@ export function App() {
       />
 
       <SaveQueryDialog
+        defaultDescription={
+          activeTab.savedQueryId
+            ? (savedQueries.find((q) => q.id === activeTab.savedQueryId)?.description ?? null)
+            : null
+        }
+        defaultFolder={
+          activeTab.savedQueryId
+            ? (savedQueries.find((q) => q.id === activeTab.savedQueryId)?.folder ?? null)
+            : null
+        }
         defaultName={activeTab.title}
         isOpen={saveDialogOpen}
         onClose={() => setSaveDialogOpen(false)}
         onSave={handleSaveQuery}
+        savedQueryId={activeTab.savedQueryId}
         sql={activeTab.sql}
       />
+
+      <QueryVersionsDialog
+        isOpen={Boolean(versionsQuery)}
+        loading={versionsLoading}
+        onClose={() => setVersionsQuery(null)}
+        onRestoreVersion={handleRestoreQueryVersion}
+        query={versionsQuery}
+        versions={versionsQuery ? (versionsByQueryId[versionsQuery.id] ?? []) : []}
+      />
+
+      <Settings isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }
@@ -684,8 +937,9 @@ function ResizeHandle({
       aria-valuemax={460}
       onPointerDown={(event) => onPointerDown(side, event)}
       onKeyDown={(event) => {
-        if (event.key === 'ArrowLeft') onAdjust(side, -16);
-        if (event.key === 'ArrowRight') onAdjust(side, 16);
+        const multiplier = side === 'left' ? 1 : -1;
+        if (event.key === 'ArrowLeft') onAdjust(side, -16 * multiplier);
+        if (event.key === 'ArrowRight') onAdjust(side, 16 * multiplier);
       }}
     />
   );

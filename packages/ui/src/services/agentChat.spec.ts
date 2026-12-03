@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  classifyAgentError,
+  MALFORMED_RESPONSE_FALLBACK_TEXT,
+  normalizeAgentResponseText,
   sendAgentMessageWithReconnect,
   type AgentMessagePayload,
   type AgentStreamTransport,
@@ -151,5 +154,57 @@ describe('sendAgentMessageWithReconnect', () => {
     } finally {
       delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
     }
+  });
+
+  it('classifica erros de LLM fora do ar, rate limit e resposta malformada com mensagens amigáveis (Dia 83)', () => {
+    const offline = classifyAgentError(new Error('connect ECONNREFUSED 127.0.0.1:4318'));
+    expect(offline.kind).toBe('offline');
+    expect(offline.userMessage).toMatch(/fora do ar|inacessível/i);
+
+    const rateLimit = classifyAgentError(
+      new Error('agent-proxy retornou status HTTP 429: Orçamento diário excedido'),
+    );
+    expect(rateLimit.kind).toBe('rate_limit');
+    expect(rateLimit.userMessage).toMatch(/limite de requisições|rate limit/i);
+
+    const malformed = classifyAgentError(new Error('Unexpected end of JSON input'));
+    expect(malformed.kind).toBe('malformed');
+    expect(malformed.userMessage).toMatch(/malformada|fallback/i);
+  });
+
+  it('aplica fallback seguro quando o transporte retorna resposta vazia ou JSON corrompido (Dia 83)', async () => {
+    expect(normalizeAgentResponseText('')).toEqual({
+      malformed: true,
+      text: MALFORMED_RESPONSE_FALLBACK_TEXT,
+    });
+    expect(normalizeAgentResponseText('{"candidates": [{"content":')).toEqual({
+      malformed: true,
+      text: MALFORMED_RESPONSE_FALLBACK_TEXT,
+    });
+
+    const malformedTransport: AgentStreamTransport = async (_payload, onDelta) => {
+      onDelta({ delta: '{"broken":', done: true, model: 'gemini-3.8-flash', provider: 'gemini' });
+      return {
+        attempts: 1,
+        model: 'gemini-3.8-flash',
+        provider: 'gemini',
+        text: '{"broken":',
+      };
+    };
+
+    let displayed = '';
+    const result = await sendAgentMessageWithReconnect(
+      BASE_PAYLOAD,
+      {
+        onDelta: (chunk, replaceText) => {
+          displayed = replaceText ? chunk.delta : `${displayed}${chunk.delta}`;
+        },
+      },
+      { maxRetries: 0, transport: malformedTransport },
+    );
+
+    expect(result.malformed).toBe(true);
+    expect(result.text).toBe(MALFORMED_RESPONSE_FALLBACK_TEXT);
+    expect(displayed).toBe(MALFORMED_RESPONSE_FALLBACK_TEXT);
   });
 });

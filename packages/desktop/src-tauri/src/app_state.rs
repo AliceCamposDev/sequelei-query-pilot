@@ -55,8 +55,9 @@ pub enum AppStateError {
     Serialization(#[from] serde_json::Error),
 }
 
-/// Cria a tabela `app_state` e ativa WAL + synchronous FULL para resistência a crash.
+/// Cria a tabela `app_state` e ativa WAL + busy_timeout + synchronous FULL para resistência a crash.
 pub fn init_app_state_schema(db: &Connection) -> Result<(), rusqlite::Error> {
+    let _ = db.busy_timeout(std::time::Duration::from_millis(5000));
     let _ = db.pragma_update(None, "journal_mode", "WAL");
     let _ = db.pragma_update(None, "synchronous", "FULL");
 
@@ -69,6 +70,27 @@ pub fn init_app_state_schema(db: &Connection) -> Result<(), rusqlite::Error> {
         [],
     )?;
     Ok(())
+}
+
+fn is_sqlite_corruption_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn quarantine_corrupt_sqlite_files(db_path: &Path) {
+    if db_path.exists() {
+        let backup = db_path.with_extension("db.corrupt");
+        let _ = fs::rename(db_path, backup);
+    }
+    let raw = db_path.as_os_str().to_string_lossy();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = std::path::PathBuf::from(format!("{raw}{suffix}"));
+        if sidecar.exists() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
 }
 
 /// Persiste o estado das abas na tabela `app_state` dentro de uma transação atômica.
@@ -125,16 +147,14 @@ pub fn save_app_state_to_path(
         Ok(conn)
     }) {
         Ok(conn) => conn,
-        Err(_) => {
-            // Se o arquivo anterior estiver corrompido, move-o para backup e recria limpo
-            if db_path.exists() {
-                let backup = db_path.with_extension("db.corrupt");
-                let _ = fs::rename(db_path, backup);
-            }
+        Err(err) if is_sqlite_corruption_error(&err) => {
+            // Apenas corrupção real do banco (nunca SQLITE_BUSY/lock) aciona quarentena do arquivo
+            quarantine_corrupt_sqlite_files(db_path);
             let fresh = Connection::open(db_path)?;
             init_app_state_schema(&fresh)?;
             fresh
         }
+        Err(err) => return Err(AppStateError::Storage(err)),
     };
 
     save_app_state_to_db(&db, state)

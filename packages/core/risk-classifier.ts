@@ -234,6 +234,17 @@ function findTopLevelWhereIndex(codeTokens: readonly Token[]): number {
   return -1;
 }
 
+const WHERE_STOP_KEYWORDS = new Set([
+  'option',
+  'output',
+  'order',
+  'group',
+  'having',
+  'union',
+  'except',
+  'intersect',
+]);
+
 function sliceWhereCondition(codeTokens: readonly Token[], startIndex: number): Token[] {
   const result: Token[] = [];
   let depth = 0;
@@ -243,11 +254,117 @@ function sliceWhereCondition(codeTokens: readonly Token[], startIndex: number): 
     if (token.text === '(') depth += 1;
     else if (token.text === ')') depth = Math.max(0, depth - 1);
 
-    if (depth === 0 && token.text === ';') break;
+    if (depth === 0) {
+      if (token.text === ';') break;
+      if (WHERE_STOP_KEYWORDS.has(token.text.toLowerCase())) break;
+    }
     result.push(token);
   }
 
   return result;
+}
+
+function normalizeIdentifierName(token: Token): string {
+  return token.text
+    .replace(/^\[|\]$/g, '')
+    .replace(/^"|"$/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+function evaluateConstantNumeric(tokens: readonly Token[]): number | null {
+  const unwrapped = unwrapOuterParens(tokens);
+  if (unwrapped.length === 0) return null;
+
+  if (unwrapped.length === 1 && unwrapped[0]!.kind === 'number') {
+    const num = Number(unwrapped[0]!.text);
+    return Number.isNaN(num) ? null : num;
+  }
+
+  if (
+    unwrapped.length === 2 &&
+    (unwrapped[0]!.text === '+' || unwrapped[0]!.text === '-') &&
+    unwrapped[1]!.kind === 'number'
+  ) {
+    const num = Number(unwrapped[1]!.text);
+    if (Number.isNaN(num)) return null;
+    return unwrapped[0]!.text === '-' ? -num : num;
+  }
+
+  // Soma / subtração simples constante no nível superior (ex.: 1 + 1, 2 - 1)
+  let depth = 0;
+  for (let i = unwrapped.length - 1; i >= 1; i -= 1) {
+    const text = unwrapped[i]!.text;
+    if (text === ')') depth += 1;
+    else if (text === '(') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (text === '+' || text === '-')) {
+      const left = evaluateConstantNumeric(unwrapped.slice(0, i));
+      const right = evaluateConstantNumeric(unwrapped.slice(i + 1));
+      if (left !== null && right !== null) {
+        return text === '+' ? left + right : left - right;
+      }
+    }
+  }
+
+  return null;
+}
+
+function isAlwaysFalsePredicate(conditionTokens: readonly Token[]): boolean {
+  const unwrapped = unwrapOuterParens(conditionTokens);
+  if (unwrapped.length === 1 && unwrapped[0]!.text.toLowerCase() === 'false') return true;
+  if (unwrapped[0]?.text.toLowerCase() === 'not') {
+    return isAlwaysTruePredicate(unwrapped.slice(1));
+  }
+  const cmp = evaluateConstantComparison(unwrapped);
+  return cmp === false;
+}
+
+function evaluateConstantComparison(tokens: readonly Token[]): boolean | null {
+  let depth = 0;
+  let opIndex = -1;
+  const ops = new Set(['=', '<>', '!=', '>', '<', '>=', '<=']);
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const text = tokens[i]!.text;
+    if (text === '(') depth += 1;
+    else if (text === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ops.has(text)) {
+      opIndex = i;
+      break;
+    }
+  }
+
+  if (opIndex <= 0 || opIndex >= tokens.length - 1) return null;
+
+  const leftSlice = unwrapOuterParens(tokens.slice(0, opIndex));
+  const op = tokens[opIndex]!.text;
+  const rightSlice = unwrapOuterParens(tokens.slice(opIndex + 1));
+
+  const leftNum = evaluateConstantNumeric(leftSlice);
+  const rightNum = evaluateConstantNumeric(rightSlice);
+  if (leftNum !== null && rightNum !== null) {
+    if (op === '=') return leftNum === rightNum;
+    if (op === '<>' || op === '!=') return leftNum !== rightNum;
+    if (op === '>') return leftNum > rightNum;
+    if (op === '<') return leftNum < rightNum;
+    if (op === '>=') return leftNum >= rightNum;
+    if (op === '<=') return leftNum <= rightNum;
+  }
+
+  if (leftSlice.length === 1 && rightSlice.length === 1) {
+    const leftLit = normalizeLiteral(leftSlice[0]!);
+    const rightLit = normalizeLiteral(rightSlice[0]!);
+    if (leftLit !== null && rightLit !== null) {
+      if (op === '=') return leftLit === rightLit;
+      if (op === '<>' || op === '!=') return leftLit !== rightLit;
+      if (op === '>') return leftLit > rightLit;
+      if (op === '<') return leftLit < rightLit;
+      if (op === '>=') return leftLit >= rightLit;
+      if (op === '<=') return leftLit <= rightLit;
+    }
+  }
+
+  return null;
 }
 
 function isAlwaysTruePredicate(conditionTokens: readonly Token[]): boolean {
@@ -265,41 +382,77 @@ function isAlwaysTruePredicate(conditionTokens: readonly Token[]): boolean {
   }
 
   if (unwrapped[0]?.text.toLowerCase() === 'not') {
-    const inner = unwrapOuterParens(unwrapped.slice(1));
-    if (inner.length === 3 && inner[1]?.text === '=') {
-      const left = normalizeLiteral(inner[0]!);
-      const right = normalizeLiteral(inner[2]!);
-      return left !== null && right !== null && left !== right;
-    }
-    return false;
+    return isAlwaysFalsePredicate(unwrapped.slice(1));
   }
+
+  // `1 IS NOT NULL`, `'a' IS NOT NULL`
+  if (
+    unwrapped.length === 4 &&
+    unwrapped[1]?.text.toLowerCase() === 'is' &&
+    unwrapped[2]?.text.toLowerCase() === 'not' &&
+    unwrapped[3]?.text.toLowerCase() === 'null' &&
+    normalizeLiteral(unwrapped[0]!) !== null
+  ) {
+    return true;
+  }
+
+  // `1 IN (1)` / `'a' IN ('a', 'b')`
+  if (
+    unwrapped.length >= 4 &&
+    unwrapped[1]?.text.toLowerCase() === 'in' &&
+    unwrapped[2]?.text === '(' &&
+    unwrapped[unwrapped.length - 1]?.text === ')'
+  ) {
+    const lhs = normalizeLiteral(unwrapped[0]!);
+    if (lhs !== null) {
+      const list = unwrapped.slice(3, -1).filter((t) => t.text !== ',');
+      if (list.some((item) => normalizeLiteral(item) === lhs)) {
+        return true;
+      }
+    }
+  }
+
+  // `EXISTS (SELECT 1)` sem FROM
+  if (
+    unwrapped.length >= 4 &&
+    unwrapped[0]?.text.toLowerCase() === 'exists' &&
+    unwrapped[1]?.text === '(' &&
+    unwrapped[unwrapped.length - 1]?.text === ')'
+  ) {
+    const inner = unwrapped.slice(2, -1);
+    const hasFrom = inner.some((t) => t.kind === 'keyword' && t.text.toLowerCase() === 'from');
+    if (inner[0]?.text.toLowerCase() === 'select' && !hasFrom) {
+      return true;
+    }
+  }
+
+  // `1 BETWEEN 0 AND 2`
+  if (
+    unwrapped.length === 5 &&
+    unwrapped[1]?.text.toLowerCase() === 'between' &&
+    unwrapped[3]?.text.toLowerCase() === 'and'
+  ) {
+    const val = evaluateConstantNumeric([unwrapped[0]!]);
+    const low = evaluateConstantNumeric([unwrapped[2]!]);
+    const high = evaluateConstantNumeric([unwrapped[4]!]);
+    if (val !== null && low !== null && high !== null && val >= low && val <= high) {
+      return true;
+    }
+  }
+
+  const cmp = evaluateConstantComparison(unwrapped);
+  if (cmp === true) return true;
 
   if (unwrapped.length === 3) {
     const left = unwrapped[0]!;
     const op = unwrapped[1]!.text;
     const right = unwrapped[2]!;
 
-    const leftLit = normalizeLiteral(left);
-    const rightLit = normalizeLiteral(right);
-
-    if (leftLit !== null && rightLit !== null) {
-      if (op === '=') return leftLit === rightLit;
-      if (op === '<>' || op === '!=') return leftLit !== rightLit;
-      const leftNum = Number(leftLit);
-      const rightNum = Number(rightLit);
-      if (!Number.isNaN(leftNum) && !Number.isNaN(rightNum)) {
-        if (op === '>') return leftNum > rightNum;
-        if (op === '<') return leftNum < rightNum;
-        if (op === '>=') return leftNum >= rightNum;
-        if (op === '<=') return leftNum <= rightNum;
-      }
-    }
-
     if (
       op === '=' &&
       left.kind === 'identifier' &&
       right.kind === 'identifier' &&
-      left.text.toLowerCase() === right.text.toLowerCase()
+      normalizeIdentifierName(left) === normalizeIdentifierName(right)
     ) {
       return true;
     }
@@ -337,12 +490,25 @@ function splitTopLevelByKeyword(tokens: readonly Token[], keyword: string): Toke
   const parts: Token[][] = [];
   let current: Token[] = [];
   let depth = 0;
+  let pendingBetweenAnd = false;
 
   for (const token of tokens) {
     if (token.text === '(') depth += 1;
     else if (token.text === ')') depth = Math.max(0, depth - 1);
 
-    if (depth === 0 && token.kind === 'keyword' && token.text.toLowerCase() === keyword) {
+    const lower = token.text.toLowerCase();
+    if (depth === 0 && keyword === 'and' && token.kind === 'keyword' && lower === 'between') {
+      pendingBetweenAnd = true;
+      current.push(token);
+      continue;
+    }
+
+    if (depth === 0 && token.kind === 'keyword' && lower === keyword) {
+      if (keyword === 'and' && pendingBetweenAnd) {
+        pendingBetweenAnd = false;
+        current.push(token);
+        continue;
+      }
       parts.push(current);
       current = [];
       continue;
@@ -357,7 +523,11 @@ function splitTopLevelByKeyword(tokens: readonly Token[], keyword: string): Toke
 
 function normalizeLiteral(token: Token): string | null {
   if (token.kind === 'number') return String(Number(token.text));
-  if (token.kind === 'string') return token.text;
+  if (token.kind === 'string') {
+    const stripped =
+      token.text.startsWith("N'") || token.text.startsWith("n'") ? token.text.slice(1) : token.text;
+    return stripped.toLowerCase();
+  }
   return null;
 }
 
@@ -366,14 +536,43 @@ function extractTargetObject(codeTokens: readonly Token[], keyword: string): str
   if (kwIndex === -1) return undefined;
 
   let cursor = kwIndex + 1;
+
+  // `CREATE OR ALTER ...`
+  if (
+    codeTokens[cursor]?.text.toLowerCase() === 'or' &&
+    codeTokens[cursor + 1]?.text.toLowerCase() === 'alter'
+  ) {
+    cursor += 2;
+  }
+
+  // `EXEC @ret = dbo.sp_Foo`
+  if (
+    (keyword === 'exec' || keyword === 'execute') &&
+    codeTokens[cursor]?.text.startsWith('@') &&
+    codeTokens[cursor + 1]?.text === '='
+  ) {
+    cursor += 2;
+  }
+
+  // Modificadores de índice (`UNIQUE`, `CLUSTERED`, `NONCLUSTERED`)
+  const indexModifiers = new Set(['unique', 'clustered', 'nonclustered']);
+  while (codeTokens[cursor] && indexModifiers.has(codeTokens[cursor]!.text.toLowerCase())) {
+    cursor += 1;
+  }
+
   const objectTypes = new Set([
     'table',
     'view',
     'procedure',
     'proc',
+    'function',
+    'trigger',
     'index',
     'database',
     'schema',
+    'synonym',
+    'type',
+    'sequence',
   ]);
 
   if (codeTokens[cursor] && objectTypes.has(codeTokens[cursor]!.text.toLowerCase())) {

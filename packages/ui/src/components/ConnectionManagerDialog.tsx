@@ -59,13 +59,20 @@ export function ConnectionManagerDialog({
     null,
   );
   const [creatingDb, setCreatingDb] = useState(false);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingDbCreate, setPendingDbCreate] = useState<{
     connection: ConnectionSummary;
     dbName: string;
   } | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setPassword('');
+      setPendingDeleteId(null);
+      setFormError(null);
+      return;
+    }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !pendingDbCreate) {
         event.preventDefault();
@@ -80,13 +87,29 @@ export function ConnectionManagerDialog({
 
   const activeConnection = connections.find((conn) => conn.id === activeConnectionId) ?? null;
 
+  const handleConfirmDelete = async (id: string) => {
+    setDeletingId(id);
+    setFormError(null);
+    try {
+      await onDeleteConnection(id);
+      setPendingDeleteId(null);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setFormError(null);
     setSubmitting(true);
 
     try {
-      const parsedPort = Number(port);
+      const trimmedPort = port.trim();
+      const parsedPort = trimmedPort === '' ? 1433 : Number(trimmedPort);
+      const validPort =
+        Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 1433;
       const payload: CreateConnectionPayload = {
         auth:
           authType === 'sql' ? { password, type: 'sql', user: username } : { type: 'windows_sspi' },
@@ -94,7 +117,7 @@ export function ConnectionManagerDialog({
         environment,
         host,
         name,
-        port: Number.isFinite(parsedPort) ? parsedPort : 1433,
+        port: validPort,
         trustServerCertificate,
         ...(database.trim() ? { database: database.trim() } : {}),
       };
@@ -272,11 +295,37 @@ export function ConnectionManagerDialog({
                         <button
                           type="button"
                           className="danger-btn"
-                          onClick={() => void onDeleteConnection(conn.id)}
+                          onClick={() => setPendingDeleteId(conn.id)}
                         >
                           Excluir
                         </button>
                       </div>
+                      {pendingDeleteId === conn.id && (
+                        <div
+                          className="saved-query-delete-confirm"
+                          role="alertdialog"
+                          aria-label={`Confirmar exclusão da conexão ${conn.name}`}
+                        >
+                          <span>
+                            {conn.environment === 'production'
+                              ? `Excluir conexão de PRODUÇÃO "${conn.name}"?`
+                              : `Deseja excluir a conexão "${conn.name}"?`}
+                          </span>
+                          <div className="saved-query-delete-confirm-actions">
+                            <button type="button" onClick={() => setPendingDeleteId(null)}>
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              className="saved-query-delete-confirm-danger"
+                              disabled={deletingId === conn.id}
+                              onClick={() => void handleConfirmDelete(conn.id)}
+                            >
+                              {deletingId === conn.id ? 'Excluindo...' : 'Confirmar exclusão'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </li>
                   );
                 })}
@@ -376,9 +425,14 @@ export function ConnectionManagerDialog({
                   Ambiente
                   <select
                     value={environment}
-                    onChange={(event) =>
-                      setEnvironment(event.target.value as ConnectionEnvironment)
-                    }
+                    onChange={(event) => {
+                      const nextEnv = event.target.value as ConnectionEnvironment;
+                      setEnvironment(nextEnv);
+                      if (nextEnv === 'production') {
+                        setEncrypt(true);
+                        setTrustServerCertificate(false);
+                      }
+                    }}
                   >
                     <option value="dev">dev</option>
                     <option value="staging">staging</option>

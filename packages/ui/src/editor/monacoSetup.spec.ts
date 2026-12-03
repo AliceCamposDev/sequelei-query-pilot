@@ -45,7 +45,7 @@ describe('monacoSetup', () => {
     const lightRules = definedThemes[SQL_THEME_LIGHT]?.rules ?? [];
     const lightNolockRule = lightRules.find((rule) => rule.token === 'nolock');
     expect(lightNolockRule).toBeDefined();
-    expect(lightNolockRule?.foreground).toBe('c9457a');
+    expect(lightNolockRule?.foreground).toBe('a82055');
   });
 
   it('cria tokens provider baseado em @sequelei/core atribuindo token nolock', () => {

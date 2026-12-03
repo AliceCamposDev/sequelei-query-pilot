@@ -121,67 +121,72 @@ pub fn save_query(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(generate_saved_query_id);
 
-    let existing_created_at: Option<String> = db
+    let tx = db.unchecked_transaction()?;
+
+    let existing_row: Option<(String, String)> = tx
         .query_row(
-            "SELECT created_at FROM saved_query WHERE id = ?1",
+            "SELECT created_at, sql_text FROM saved_query WHERE id = ?1",
             [&id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
 
-    let created_at = match existing_created_at {
-        Some(existing) => {
-            db.execute(
+    let (created_at, sql_changed) = match existing_row {
+        Some((existing_created, existing_sql)) => {
+            tx.execute(
                 "UPDATE saved_query
                  SET name = ?2, description = ?3, folder = ?4, sql_text = ?5, updated_at = ?6
                  WHERE id = ?1",
                 params![&id, &name, &description, &folder, &sql, &now],
             )?;
-            existing
+            (existing_created, existing_sql != sql)
         }
         None => {
-            db.execute(
+            tx.execute(
                 "INSERT INTO saved_query (id, name, description, folder, sql_text, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![&id, &name, &description, &folder, &sql, &now, &now],
             )?;
-            now.clone()
+            (now.clone(), true)
         }
     };
 
-    let last_version: u32 = db
-        .query_row(
-            "SELECT COALESCE(MAX(version_number), 0) FROM saved_query_version WHERE saved_query_id = ?1",
-            [&id],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-
-    let next_version = last_version.saturating_add(1);
-    db.execute(
-        "INSERT INTO saved_query_version (saved_query_id, version_number, sql_text, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![&id, next_version, &sql, &now],
+    let last_version: u32 = tx.query_row(
+        "SELECT COALESCE(MAX(version_number), 0) FROM saved_query_version WHERE saved_query_id = ?1",
+        [&id],
+        |row| row.get(0),
     )?;
 
-    // Retenção de versionamento leve: mantém no máximo MAX_SAVED_QUERY_VERSIONS (10) versões mais recentes.
-    db.execute(
-        "DELETE FROM saved_query_version
-         WHERE saved_query_id = ?1
-           AND id NOT IN (
-               SELECT id FROM saved_query_version
-               WHERE saved_query_id = ?1
-               ORDER BY version_number DESC
-               LIMIT ?2
-           )",
-        params![&id, MAX_SAVED_QUERY_VERSIONS as i64],
-    )?;
+    // Só grava nova versão se for criação inicial, se o SQL mudou ou se não houver nenhuma versão registrada.
+    if sql_changed || last_version == 0 {
+        let next_version = last_version.saturating_add(1);
+        tx.execute(
+            "INSERT INTO saved_query_version (saved_query_id, version_number, sql_text, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![&id, next_version, &sql, &now],
+        )?;
 
-    let version_count: i64 = db.query_row(
+        // Retenção de versionamento leve: mantém no máximo MAX_SAVED_QUERY_VERSIONS (10) versões mais recentes.
+        tx.execute(
+            "DELETE FROM saved_query_version
+             WHERE saved_query_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM saved_query_version
+                   WHERE saved_query_id = ?1
+                   ORDER BY version_number DESC
+                   LIMIT ?2
+               )",
+            params![&id, MAX_SAVED_QUERY_VERSIONS as i64],
+        )?;
+    }
+
+    let version_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM saved_query_version WHERE saved_query_id = ?1",
         [&id],
         |row| row.get(0),
     )?;
+
+    tx.commit()?;
 
     Ok(SavedQuery {
         id,

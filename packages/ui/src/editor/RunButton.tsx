@@ -1,5 +1,5 @@
 import { classifyRisk, type RiskAssessment } from '@sequelei/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -32,14 +32,23 @@ function nextExecutionId(): string {
 
 interface PendingExecution {
   assessment: RiskAssessment;
+  connectionId?: string;
+  environment: ConnectionEnvironment;
   executionId: string;
   prepared: PrepareSqlResult;
+}
+
+export interface ExternalRunRequest {
+  id: number;
+  sql: string;
 }
 
 export interface RunButtonProps {
   connectionId?: string;
   environment?: ConnectionEnvironment;
+  externalRunRequest?: ExternalRunRequest | null;
   invoker?: ExecutionInvoker;
+  onExternalRunHandled?: () => void;
   selectedSql?: string;
   sql: string;
 }
@@ -47,7 +56,9 @@ export interface RunButtonProps {
 export function RunButton({
   connectionId,
   environment = 'dev',
+  externalRunRequest,
   invoker,
+  onExternalRunHandled,
   selectedSql,
   sql,
 }: RunButtonProps) {
@@ -59,11 +70,19 @@ export function RunButton({
     (state: RootState) => state.preferences.queryTimeoutMs || DEFAULT_QUERY_TIMEOUT_MS,
   );
   const [pendingExecution, setPendingExecution] = useState<PendingExecution | null>(null);
+  const lastHandledExternalIdRef = useRef<number | null>(null);
 
   const isRunning = execution.status === 'running';
 
   const executePrepared = useCallback(
-    async (prepared: PrepareSqlResult, executionId: string, confirmed = false) => {
+    async (
+      prepared: PrepareSqlResult,
+      executionId: string,
+      confirmed = false,
+      targetConnectionId?: string,
+    ) => {
+      const effectiveConnectionId =
+        targetConnectionId !== undefined ? targetConnectionId : connectionId;
       dispatch(
         startExecution({
           executableSql: prepared.executableSql,
@@ -78,7 +97,7 @@ export function RunButton({
           prepared.executableSql,
           {
             ...(confirmed ? { confirmed: true } : {}),
-            ...(connectionId ? { connectionId } : {}),
+            ...(effectiveConnectionId ? { connectionId: effectiveConnectionId } : {}),
             executionId,
             timeoutMs: queryTimeoutMs,
           },
@@ -98,41 +117,74 @@ export function RunButton({
     [connectionId, dispatch, invoker, queryTimeoutMs],
   );
 
-  const handleRun = useCallback(async () => {
-    const rawSql = selectedSql && selectedSql.trim().length > 0 ? selectedSql : sql;
-    const executionId = nextExecutionId();
+  const handleRun = useCallback(
+    async (sqlOverride?: string) => {
+      const rawSql =
+        sqlOverride !== undefined
+          ? sqlOverride
+          : selectedSql && selectedSql.trim().length > 0
+            ? selectedSql
+            : sql;
+      const executionId = nextExecutionId();
 
-    let prepared: PrepareSqlResult;
-    try {
-      prepared = prepareSql(rawSql, { applyNolock });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      dispatch(
-        startExecution({
-          executableSql: rawSql,
+      let prepared: PrepareSqlResult;
+      try {
+        prepared = prepareSql(rawSql, { applyNolock });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        dispatch(
+          startExecution({
+            executableSql: rawSql,
+            executionId,
+            nolockApplied: false,
+            warnings: [],
+          }),
+        );
+        dispatch(failExecution({ error: message, executionId }));
+        return;
+      }
+
+      const assessment = classifyRisk(prepared.executableSql);
+      if (assessment.requiresConfirmation) {
+        setPendingExecution({
+          assessment,
+          ...(connectionId ? { connectionId } : {}),
+          environment,
           executionId,
-          nolockApplied: false,
-          warnings: [],
-        }),
-      );
-      dispatch(failExecution({ error: message, executionId }));
-      return;
-    }
+          prepared,
+        });
+        return;
+      }
 
-    const assessment = classifyRisk(prepared.executableSql);
-    if (assessment.requiresConfirmation) {
-      setPendingExecution({ assessment, executionId, prepared });
-      return;
-    }
+      await executePrepared(prepared, executionId, false, connectionId);
+    },
+    [
+      applyNolock,
+      connectionId,
+      dispatch,
+      environment,
+      executePrepared,
+      prepareSql,
+      selectedSql,
+      sql,
+    ],
+  );
 
-    await executePrepared(prepared, executionId);
-  }, [applyNolock, dispatch, executePrepared, prepareSql, selectedSql, sql]);
+  useEffect(() => {
+    if (!externalRunRequest) return;
+    if (lastHandledExternalIdRef.current === externalRunRequest.id) return;
+    lastHandledExternalIdRef.current = externalRunRequest.id;
+    onExternalRunHandled?.();
+    if (!isRunning && !pendingExecution) {
+      void handleRun(externalRunRequest.sql);
+    }
+  }, [externalRunRequest, handleRun, isRunning, onExternalRunHandled, pendingExecution]);
 
   const handleConfirmPending = useCallback(() => {
     if (!pendingExecution) return;
     const target = pendingExecution;
     setPendingExecution(null);
-    void executePrepared(target.prepared, target.executionId, true);
+    void executePrepared(target.prepared, target.executionId, true, target.connectionId);
   }, [executePrepared, pendingExecution]);
 
   const handleCancelPending = useCallback(() => {
@@ -153,6 +205,12 @@ export function RunButton({
         !isRunning &&
         !pendingExecution
       ) {
+        const target = event.target as HTMLElement | null;
+        if (
+          target?.closest?.('[role="dialog"], [role="alertdialog"], [data-testid="chat-panel"]')
+        ) {
+          return;
+        }
         event.preventDefault();
         void handleRun();
       }
@@ -163,8 +221,8 @@ export function RunButton({
   }, [handleRun, isRunning, pendingExecution]);
 
   const productionWritePhrase =
-    environment === 'production' &&
     pendingExecution &&
+    pendingExecution.environment === 'production' &&
     pendingExecution.assessment.commandKind !== 'read'
       ? 'CONFIRMAR EM PRODUÇÃO'
       : undefined;

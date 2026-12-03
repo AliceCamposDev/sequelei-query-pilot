@@ -1,11 +1,16 @@
 use std::fs;
+use std::sync::Mutex;
+use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+struct AuditLogLock(Mutex<()>);
 
 mod agent_chat;
 mod app_state;
 mod audit_log;
+mod chat_history;
 mod connections;
 mod credential_store;
 mod execution_plan;
@@ -16,10 +21,11 @@ mod saved_queries;
 mod sql_connection;
 
 pub use agent_chat::{
-    parse_http_host_port, send_agent_message_with_transport, validate_bearer_token_header,
-    AgentChatError, AgentChatMessage, AgentStreamChunk, AgentTransport, HttpAgentProxyTransport,
-    RawSseChunk, SendAgentMessagePayload, SendAgentMessageResponse, DEFAULT_AGENT_MAX_RETRIES,
-    DEFAULT_AGENT_PROXY_URL, DEFAULT_AGENT_TIMEOUT_MS,
+    parse_http_host_port, send_agent_message_with_transport, stream_http_sse_over_io,
+    validate_bearer_token_header, AgentChatError, AgentChatMessage, AgentStreamChunk,
+    AgentTransport, HttpAgentProxyTransport, RawSseChunk, SendAgentMessagePayload,
+    SendAgentMessageResponse, DEFAULT_AGENT_MAX_RETRIES, DEFAULT_AGENT_PROXY_URL,
+    DEFAULT_AGENT_TIMEOUT_MS,
 };
 pub use app_state::{
     init_app_state_schema, load_app_state_from_db, load_app_state_from_path,
@@ -31,6 +37,13 @@ pub use audit_log::{
     log_execution, redact_sql_secrets, AuditLogEntry, AuditLogError, AuditStatus,
     LogRotationConfig, NewAuditLogEntry, RotatingAuditLogger, DEFAULT_LOG_MAX_BYTES,
     DEFAULT_LOG_RETENTION_DAYS,
+};
+pub use chat_history::{
+    clear_chat_history, init_chat_history_schema, load_chat_backup_config, load_chat_history,
+    maybe_run_chat_backup, resolve_chat_backup_dir, run_chat_backup_now, save_chat_backup_config,
+    save_chat_message, set_chat_feedback, ChatBackupConfig, ChatBackupDocument, ChatBackupReport,
+    ChatFeedbackRating, ChatHistoryError, PersistedChatMessage, CHAT_BACKUP_SCHEMA_VERSION,
+    DEFAULT_BACKUP_FOLDER, DEFAULT_BACKUP_INTERVAL_MINUTES, DEFAULT_BACKUP_MAX_BYTES,
 };
 pub use execution_plan::{
     get_execution_plan_with_executor, parse_showplan_xml, validate_showplan_sql, ExecutionPlan,
@@ -455,6 +468,71 @@ fn list_saved_query_versions_command(
     list_saved_query_versions(&db, &id).map_err(|error| error.to_string())
 }
 
+#[tauri::command(rename = "load_chat_history")]
+fn load_chat_history_command(app: AppHandle) -> Result<Vec<PersistedChatMessage>, String> {
+    let db = open_app_database(&app)?;
+    load_chat_history(&db).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "save_chat_message")]
+fn save_chat_message_command(
+    message: PersistedChatMessage,
+    app: AppHandle,
+) -> Result<Option<ChatBackupReport>, String> {
+    let db = open_app_database(&app)?;
+    save_chat_message(&db, &message).map_err(|error| error.to_string())?;
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    maybe_run_chat_backup(&db, &app_dir, now_secs).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "set_chat_feedback")]
+fn set_chat_feedback_command(
+    message_id: String,
+    rating: Option<ChatFeedbackRating>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let db = open_app_database(&app)?;
+    set_chat_feedback(&db, &message_id, rating).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "clear_chat_history")]
+fn clear_chat_history_command(app: AppHandle) -> Result<(), String> {
+    let db = open_app_database(&app)?;
+    clear_chat_history(&db).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "load_chat_backup_config")]
+fn load_chat_backup_config_command(app: AppHandle) -> Result<ChatBackupConfig, String> {
+    let db = open_app_database(&app)?;
+    load_chat_backup_config(&db).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "save_chat_backup_config")]
+fn save_chat_backup_config_command(
+    config: ChatBackupConfig,
+    app: AppHandle,
+) -> Result<ChatBackupConfig, String> {
+    let db = open_app_database(&app)?;
+    save_chat_backup_config(&db, &config).map_err(|error| error.to_string())
+}
+
+#[tauri::command(rename = "run_chat_backup")]
+fn run_chat_backup_command(app: AppHandle) -> Result<ChatBackupReport, String> {
+    let db = open_app_database(&app)?;
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    run_chat_backup_now(&db, &app_dir, "manual").map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn send_agent_message(
     payload: SendAgentMessagePayload,
@@ -476,12 +554,37 @@ async fn send_agent_message(
     .map_err(|error| error.to_string())
 }
 
+fn read_u64_preference(db: &Connection, camel_key: &str, snake_key: &str) -> Option<u64> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM user_preference WHERE key = ?1 OR key = ?2 LIMIT 1",
+            [camel_key, snake_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+}
+
 fn record_audit_log(app: &AppHandle, entry: NewAuditLogEntry) {
     if let Ok(db) = open_app_database(app) {
         if let Ok(saved) = log_execution(&db, &entry) {
             if let Ok(app_dir) = app.path().app_data_dir() {
-                let logger = RotatingAuditLogger::new(LogRotationConfig::new(app_dir.join("logs")));
+                let mut config = LogRotationConfig::new(app_dir.join("logs"));
+                if let Some(size) = read_u64_preference(&db, "logRotationSize", "log_rotation_size") {
+                    config.max_file_bytes = size.max(1024);
+                }
+                if let Some(days) = read_u64_preference(&db, "logRetentionDays", "log_retention_days") {
+                    config.retention_days = days.max(1);
+                }
+                let lock_state = app.try_state::<AuditLogLock>();
+                let _guard = lock_state
+                    .as_ref()
+                    .map(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()));
+                let logger = RotatingAuditLogger::new(config);
                 let _ = logger.append(&saved);
+                let _ = logger.prune_expired();
             }
         }
     }
@@ -573,6 +676,7 @@ fn app_database_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 fn open_app_database(app: &AppHandle) -> Result<Connection, String> {
     let db_path = app_database_path(app)?;
     let connection = Connection::open(db_path).map_err(|error| error.to_string())?;
+    let _ = connection.busy_timeout(Duration::from_millis(5_000));
 
     connection
         .execute(
@@ -589,6 +693,7 @@ fn open_app_database(app: &AppHandle) -> Result<Connection, String> {
 
     init_app_state_schema(&connection).map_err(|error| error.to_string())?;
     init_audit_log_schema(&connection).map_err(|error| error.to_string())?;
+    init_chat_history_schema(&connection).map_err(|error| error.to_string())?;
     init_saved_queries_schema(&connection).map_err(|error| error.to_string())?;
 
     Ok(connection)
@@ -603,8 +708,10 @@ pub fn run() {
     tauri::Builder::default()
         .manage(MetadataService::new())
         .manage(ExecutionRegistry::new())
+        .manage(AuditLogLock(Mutex::new(())))
         .invoke_handler(tauri::generate_handler![
             cancel_query,
+            clear_chat_history_command,
             create_connection,
             create_database,
             delete_connection,
@@ -623,13 +730,19 @@ pub fn run() {
             list_saved_queries_command,
             list_saved_query_versions_command,
             load_app_state,
+            load_chat_backup_config_command,
+            load_chat_history_command,
             load_preferences,
             ping_command,
+            run_chat_backup_command,
             save_app_state,
+            save_chat_backup_config_command,
+            save_chat_message_command,
             save_file,
             save_preference,
             save_query_command,
             send_agent_message,
+            set_chat_feedback_command,
             test_connection
         ])
         .run(tauri::generate_context!())

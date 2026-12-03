@@ -151,5 +151,30 @@ describe('TabBar', () => {
 
     fireEvent.keyDown(window, { ctrlKey: true, key: 'Tab' });
     expect(onSelectTab).toHaveBeenCalledWith('query-2');
+
+    onSelectTab.mockClear();
+    fireEvent.keyDown(window, { ctrlKey: true, key: 'Tab', shiftKey: true });
+    expect(onSelectTab).toHaveBeenCalledWith('query-2');
+  });
+
+  it('não exibe confirmação em Ctrl+W quando existe apenas 1 aba aberta', () => {
+    const onCloseTab = vi.fn();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+
+    render(
+      <TabBar
+        activeTabId="query-1"
+        onAddTab={vi.fn()}
+        onCloseTab={onCloseTab}
+        onSelectTab={vi.fn()}
+        tabs={[{ dirty: true, id: 'query-1', sql: 'select 1', title: 'Única' }]}
+      />,
+    );
+
+    fireEvent.keyDown(window, { ctrlKey: true, key: 'w' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(onCloseTab).not.toHaveBeenCalled();
+
+    confirmSpy.mockRestore();
   });
 });

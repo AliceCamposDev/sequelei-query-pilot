@@ -4,6 +4,7 @@ import { injectNolock } from './nolock-injector';
 
 export interface PrepareSqlOptions {
   applyNolock?: boolean;
+  lowercaseKeywords?: boolean;
   views?: ReadonlySet<string> | readonly string[];
 }
 
@@ -25,11 +26,14 @@ export function prepareSql(rawSql: string, options: PrepareSqlOptions = {}): Pre
   const commandKind = classifyCommand(rawSql);
   const applyNolock = options.applyNolock ?? true;
 
+  const formatOptions =
+    options.lowercaseKeywords !== undefined ? { lowercaseKeywords: options.lowercaseKeywords } : {};
+
   if (commandKind !== 'read' || !applyNolock) {
     return {
       commandKind,
       executableSql: rawSql,
-      formattedSql: formatSQL(rawSql),
+      formattedSql: formatSQL(rawSql, formatOptions),
       nolockApplied: false,
       warnings: [],
     };
@@ -45,7 +49,7 @@ export function prepareSql(rawSql: string, options: PrepareSqlOptions = {}): Pre
   return {
     commandKind,
     executableSql: injected.sql,
-    formattedSql: formatSQL(injected.sql),
+    formattedSql: formatSQL(injected.sql, formatOptions),
     nolockApplied,
     warnings: injected.warnings,
   };

@@ -198,6 +198,12 @@ pub fn validate_sql_execution_policy(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqlToken {
+    text: String,
+    quoted: bool,
+}
+
 /// Retorna `true` somente quando TODAS as instruções do batch são estritamente de leitura segura
 /// (`SELECT` sem `INTO`, `WITH ... SELECT` sem `INTO`, `USE`, `DECLARE`), operando em modo fail-closed.
 pub fn is_strictly_read_only_sql(sql: &str) -> bool {
@@ -229,37 +235,50 @@ pub fn is_strictly_read_only_sql(sql: &str) -> bool {
         "kill",
         "openrowset",
         "opendatasource",
+        "openquery",
         "sp_executesql",
         "xp_cmdshell",
         "set",
+        "disable",
+        "enable",
+        "writetext",
+        "updatetext",
+        "receive",
+        "send",
+        "waitfor",
+        "checkpoint",
+        "raiserror",
+        "commit",
+        "rollback",
+        "revert",
     ];
 
     // Qualquer verbo mutante/DDL/administrativo em nível 0 bloqueia imediatamente (fail-closed)
     let mut depth = 0usize;
     for tok in &tokens {
-        if tok == "(" {
+        if !tok.quoted && tok.text == "(" {
             depth += 1;
             continue;
         }
-        if tok == ")" {
+        if !tok.quoted && tok.text == ")" {
             depth = depth.saturating_sub(1);
             continue;
         }
-        if depth == 0 && MUTATING_VERBS.contains(&tok.as_str()) {
+        if depth == 0 && !tok.quoted && MUTATING_VERBS.contains(&tok.text.as_str()) {
             return false;
         }
     }
 
-    // Divide em segmentos por `;` no nível 0 e valida cada segmento individualmente
-    let mut segments: Vec<&[String]> = Vec::new();
+    // Divide em segmentos por `;` ou `go` no nível 0 e valida cada segmento individualmente
+    let mut segments: Vec<&[SqlToken]> = Vec::new();
     let mut seg_start = 0usize;
     depth = 0;
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok == "(" {
+        if !tok.quoted && tok.text == "(" {
             depth += 1;
-        } else if tok == ")" {
+        } else if !tok.quoted && tok.text == ")" {
             depth = depth.saturating_sub(1);
-        } else if depth == 0 && (tok == ";" || tok == "go") {
+        } else if depth == 0 && !tok.quoted && (tok.text == ";" || tok.text == "go") {
             if idx > seg_start {
                 segments.push(&tokens[seg_start..idx]);
             }
@@ -283,12 +302,15 @@ pub fn is_strictly_read_only_sql(sql: &str) -> bool {
     true
 }
 
-fn segment_is_read_only(seg: &[String]) -> bool {
+fn segment_is_read_only(seg: &[SqlToken]) -> bool {
     let mut idx = 0usize;
     let mut saw_read_or_setup = false;
 
     while idx < seg.len() {
-        let tok = seg[idx].as_str();
+        if seg[idx].quoted {
+            return false;
+        }
+        let tok = seg[idx].text.as_str();
         match tok {
             "use" => {
                 saw_read_or_setup = true;
@@ -302,11 +324,17 @@ fn segment_is_read_only(seg: &[String]) -> bool {
                 idx += 1;
                 let mut depth = 0usize;
                 while idx < seg.len() {
-                    if seg[idx] == "(" {
+                    if !seg[idx].quoted && seg[idx].text == "(" {
                         depth += 1;
-                    } else if seg[idx] == ")" {
+                    } else if !seg[idx].quoted && seg[idx].text == ")" {
                         depth = depth.saturating_sub(1);
-                    } else if depth == 0 && matches!(seg[idx].as_str(), "select" | "with" | "use" | "declare" | "if" | "begin") {
+                    } else if depth == 0
+                        && !seg[idx].quoted
+                        && matches!(
+                            seg[idx].text.as_str(),
+                            "select" | "with" | "use" | "declare" | "if" | "begin"
+                        )
+                    {
                         break;
                     }
                     idx += 1;
@@ -316,11 +344,17 @@ fn segment_is_read_only(seg: &[String]) -> bool {
                 idx += 1;
                 let mut depth = 0usize;
                 while idx < seg.len() {
-                    if seg[idx] == "(" {
+                    if !seg[idx].quoted && seg[idx].text == "(" {
                         depth += 1;
-                    } else if seg[idx] == ")" {
+                    } else if !seg[idx].quoted && seg[idx].text == ")" {
                         depth = depth.saturating_sub(1);
-                    } else if depth == 0 && matches!(seg[idx].as_str(), "select" | "with" | "begin" | "declare" | "use" | "if") {
+                    } else if depth == 0
+                        && !seg[idx].quoted
+                        && matches!(
+                            seg[idx].text.as_str(),
+                            "select" | "with" | "begin" | "declare" | "use" | "if"
+                        )
+                    {
                         break;
                     }
                     idx += 1;
@@ -330,7 +364,8 @@ fn segment_is_read_only(seg: &[String]) -> bool {
                 let Some(after_cte) = skip_cte_tokens(seg, idx) else {
                     return false;
                 };
-                if seg.get(after_cte).map(String::as_str) != Some("select") {
+                if seg.get(after_cte).map(|t| (!t.quoted, t.text.as_str())) != Some((true, "select"))
+                {
                     return false;
                 }
                 if select_has_into(seg, after_cte) {
@@ -352,15 +387,15 @@ fn segment_is_read_only(seg: &[String]) -> bool {
         }
     }
 
-    // Verifica que nenhum `SELECT ... INTO` adicional apareça no restante do segmento (ex.: segunda consulta sem `;`)
+    // Verifica que nenhum `SELECT ... INTO` ou CTE malformada apareça no restante do segmento
     let mut depth = 0usize;
     while idx < seg.len() {
-        let tok = seg[idx].as_str();
-        if tok == "(" {
+        let tok = &seg[idx];
+        if !tok.quoted && tok.text == "(" {
             depth += 1;
-        } else if tok == ")" {
+        } else if !tok.quoted && tok.text == ")" {
             depth = depth.saturating_sub(1);
-        } else if depth == 0 && tok == "select" && select_has_into(seg, idx) {
+        } else if depth == 0 && !tok.quoted && tok.text == "select" && select_has_into(seg, idx) {
             return false;
         }
         idx += 1;
@@ -369,24 +404,24 @@ fn segment_is_read_only(seg: &[String]) -> bool {
     saw_read_or_setup
 }
 
-fn skip_cte_tokens(tokens: &[String], with_idx: usize) -> Option<usize> {
+fn skip_cte_tokens(tokens: &[SqlToken], with_idx: usize) -> Option<usize> {
     let mut cursor = with_idx + 1;
     while cursor < tokens.len() {
         // Nome da CTE
         cursor += 1;
         // Lista opcional de colunas `(...)`
-        if tokens.get(cursor).map(String::as_str) == Some("(") {
+        if tokens.get(cursor).map(|t| (!t.quoted, t.text.as_str())) == Some((true, "(")) {
             cursor = find_matching_paren(tokens, cursor)? + 1;
         }
-        if tokens.get(cursor).map(String::as_str) != Some("as") {
+        if tokens.get(cursor).map(|t| (!t.quoted, t.text.as_str())) != Some((true, "as")) {
             return None;
         }
         cursor += 1;
-        if tokens.get(cursor).map(String::as_str) != Some("(") {
+        if tokens.get(cursor).map(|t| (!t.quoted, t.text.as_str())) != Some((true, "(")) {
             return None;
         }
         cursor = find_matching_paren(tokens, cursor)? + 1;
-        if tokens.get(cursor).map(String::as_str) == Some(",") {
+        if tokens.get(cursor).map(|t| (!t.quoted, t.text.as_str())) == Some((true, ",")) {
             cursor += 1;
             continue;
         }
@@ -395,15 +430,15 @@ fn skip_cte_tokens(tokens: &[String], with_idx: usize) -> Option<usize> {
     None
 }
 
-fn find_matching_paren(tokens: &[String], open_idx: usize) -> Option<usize> {
-    if tokens.get(open_idx).map(String::as_str) != Some("(") {
+fn find_matching_paren(tokens: &[SqlToken], open_idx: usize) -> Option<usize> {
+    if tokens.get(open_idx).map(|t| (!t.quoted, t.text.as_str())) != Some((true, "(")) {
         return None;
     }
     let mut depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
-        if tok == "(" {
+        if !tok.quoted && tok.text == "(" {
             depth += 1;
-        } else if tok == ")" {
+        } else if !tok.quoted && tok.text == ")" {
             depth -= 1;
             if depth == 0 {
                 return Some(idx);
@@ -413,21 +448,21 @@ fn find_matching_paren(tokens: &[String], open_idx: usize) -> Option<usize> {
     None
 }
 
-fn select_has_into(tokens: &[String], select_idx: usize) -> bool {
+fn select_has_into(tokens: &[SqlToken], select_idx: usize) -> bool {
     let mut depth = 0usize;
     for tok in tokens.iter().skip(select_idx + 1) {
-        if tok == "(" {
+        if !tok.quoted && tok.text == "(" {
             depth += 1;
             continue;
         }
-        if tok == ")" {
+        if !tok.quoted && tok.text == ")" {
             depth = depth.saturating_sub(1);
             continue;
         }
-        if depth > 0 {
+        if depth > 0 || tok.quoted {
             continue;
         }
-        match tok.as_str() {
+        match tok.text.as_str() {
             "from" | "union" | "except" | "intersect" | ";" => return false,
             "into" => return true,
             _ => {}
@@ -436,7 +471,7 @@ fn select_has_into(tokens: &[String], select_idx: usize) -> bool {
     false
 }
 
-fn tokenize_sql_words(sql: &str) -> Vec<String> {
+fn tokenize_sql_words(sql: &str) -> Vec<SqlToken> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -455,18 +490,28 @@ fn tokenize_sql_words(sql: &str) -> Vec<String> {
             }
             continue;
         }
-        // Comentário de bloco `/* ... */`
+        // Comentário de bloco aninhado T-SQL `/* /* ... */ */`
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let mut comment_depth = 1usize;
+            while i < bytes.len() && comment_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
-        // Literal string `'...'`
-        if b == b'\'' {
-            i += 1;
+        // Literal string `'...'` (e Unicode `N'...'`)
+        if b == b'\''
+            || ((b == b'N' || b == b'n') && i + 1 < bytes.len() && bytes[i + 1] == b'\'')
+        {
+            i += if b == b'\'' { 1 } else { 2 };
             while i < bytes.len() {
                 if bytes[i] == b'\'' {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
@@ -478,10 +523,34 @@ fn tokenize_sql_words(sql: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            tokens.push("'str'".to_string());
+            tokens.push(SqlToken {
+                text: "'str'".to_string(),
+                quoted: true,
+            });
             continue;
         }
-        // Identificador entre colchetes `[...]`
+        // Identificador entre aspas duplas `"..."` (escape `""`)
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(SqlToken {
+                text: sql[start..i].to_ascii_lowercase(),
+                quoted: true,
+            });
+            continue;
+        }
+        // Identificador entre colchetes `[...]` (escape `]]`)
         if b == b'[' {
             let start = i;
             i += 1;
@@ -496,27 +565,39 @@ fn tokenize_sql_words(sql: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            tokens.push(sql[start..i].to_ascii_lowercase());
+            tokens.push(SqlToken {
+                text: sql[start..i].to_ascii_lowercase(),
+                quoted: true,
+            });
             continue;
         }
         if matches!(b, b'(' | b')' | b';' | b',') {
-            tokens.push((b as char).to_string());
+            tokens.push(SqlToken {
+                text: (b as char).to_string(),
+                quoted: false,
+            });
             i += 1;
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'@' || b == b'#' {
+        let ch = sql[i..].chars().next().unwrap();
+        if ch.is_alphabetic() || matches!(ch, '_' | '@' | '#') {
             let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
-            {
-                i += 1;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next_ch = sql[i..].chars().next().unwrap();
+                if next_ch.is_alphanumeric() || matches!(next_ch, '_' | '$') {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
             }
-            tokens.push(sql[start..i].to_ascii_lowercase());
+            tokens.push(SqlToken {
+                text: sql[start..i].to_lowercase(),
+                quoted: false,
+            });
             continue;
         }
 
-        let ch = sql[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
 
@@ -606,7 +687,7 @@ fn sql_value_type_name(value: &SqlValue) -> &'static str {
 /// Registro concorrente de execuções em andamento para cancelamento cooperativo real.
 #[derive(Default)]
 pub struct ExecutionRegistry {
-    active: Mutex<HashMap<String, CancellationToken>>,
+    active: Mutex<HashMap<String, (u64, CancellationToken)>>,
 }
 
 impl ExecutionRegistry {
@@ -614,23 +695,29 @@ impl ExecutionRegistry {
         Self::default()
     }
 
-    pub fn register(&self, requested_id: Option<String>) -> (String, CancellationToken) {
+    fn register_with_gen(&self, requested_id: Option<String>) -> (String, u64, CancellationToken) {
         let id = requested_id
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(generate_execution_id);
+        let gen_id = EXECUTION_SEQ.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
 
         if let Ok(mut guard) = self.active.lock() {
-            guard.insert(id.clone(), token.clone());
+            guard.insert(id.clone(), (gen_id, token.clone()));
         }
 
+        (id, gen_id, token)
+    }
+
+    pub fn register(&self, requested_id: Option<String>) -> (String, CancellationToken) {
+        let (id, _, token) = self.register_with_gen(requested_id);
         (id, token)
     }
 
     pub fn cancel(&self, execution_id: &str) -> bool {
         if let Ok(guard) = self.active.lock() {
-            if let Some(token) = guard.get(execution_id) {
+            if let Some((_, token)) = guard.get(execution_id) {
                 token.cancel();
                 return true;
             }
@@ -641,7 +728,7 @@ impl ExecutionRegistry {
     pub fn cancel_all(&self) -> usize {
         if let Ok(guard) = self.active.lock() {
             let count = guard.len();
-            for token in guard.values() {
+            for (_, token) in guard.values() {
                 token.cancel();
             }
             return count;
@@ -653,9 +740,11 @@ impl ExecutionRegistry {
         self.active.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
-    fn remove(&self, execution_id: &str) {
+    fn remove_if_gen(&self, execution_id: &str, gen_id: u64) {
         if let Ok(mut guard) = self.active.lock() {
-            guard.remove(execution_id);
+            if matches!(guard.get(execution_id), Some((stored_gen, _)) if *stored_gen == gen_id) {
+                guard.remove(execution_id);
+            }
         }
     }
 
@@ -680,10 +769,11 @@ impl ExecutionRegistry {
 
         let timeout = options.resolved_timeout();
         let max_rows = options.resolved_max_rows();
-        let (execution_id, token) = self.register(options.execution_id);
+        let (execution_id, gen_id, token) = self.register_with_gen(options.execution_id);
         let _cleanup = ExecutionCleanupGuard {
             registry: self,
             execution_id: execution_id.clone(),
+            gen_id,
         };
 
         let started_at = Instant::now();
@@ -722,11 +812,12 @@ impl ExecutionRegistry {
 struct ExecutionCleanupGuard<'a> {
     registry: &'a ExecutionRegistry,
     execution_id: String,
+    gen_id: u64,
 }
 
 impl Drop for ExecutionCleanupGuard<'_> {
     fn drop(&mut self) {
-        self.registry.remove(&self.execution_id);
+        self.registry.remove_if_gen(&self.execution_id, self.gen_id);
     }
 }
 

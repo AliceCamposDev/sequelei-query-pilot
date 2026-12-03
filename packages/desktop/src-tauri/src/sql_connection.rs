@@ -100,7 +100,7 @@ impl<'a> From<ColumnData<'a>> for SqlValue {
             ColumnData::String(Some(v)) => SqlValue::Text(v.to_string()),
             ColumnData::Guid(Some(v)) => SqlValue::Text(v.to_string()),
             ColumnData::Binary(Some(v)) => SqlValue::Binary(v.to_vec()),
-            ColumnData::Numeric(Some(v)) => SqlValue::Decimal(v.to_string()),
+            ColumnData::Numeric(Some(v)) => SqlValue::Decimal(format_tiberius_numeric(v)),
             ColumnData::DateTime(Some(v)) => SqlValue::DateTime(format!("{:?}", v)),
             ColumnData::SmallDateTime(Some(v)) => SqlValue::DateTime(format!("{:?}", v)),
             ColumnData::Time(Some(v)) => SqlValue::DateTime(format!("{:?}", v)),
@@ -110,6 +110,28 @@ impl<'a> From<ColumnData<'a>> for SqlValue {
             ColumnData::Xml(Some(v)) => SqlValue::Text(v.to_string()),
             _ => SqlValue::Null,
         }
+    }
+}
+
+fn format_tiberius_numeric(v: tiberius::numeric::Numeric) -> String {
+    let value = v.value();
+    let scale = v.scale() as usize;
+    if scale == 0 {
+        return value.to_string();
+    }
+    let negative = value < 0;
+    let abs_digits = value.unsigned_abs().to_string();
+    let formatted = if abs_digits.len() <= scale {
+        let zeros = "0".repeat(scale - abs_digits.len());
+        format!("0.{zeros}{abs_digits}")
+    } else {
+        let split = abs_digits.len() - scale;
+        format!("{}.{}", &abs_digits[..split], &abs_digits[split..])
+    };
+    if negative {
+        format!("-{formatted}")
+    } else {
+        formatted
     }
 }
 
@@ -156,13 +178,15 @@ pub struct ConnectionOptions {
 
 impl ConnectionOptions {
     pub fn is_remote(&self) -> bool {
-        let h = self.host.trim().to_lowercase();
-        h != "localhost"
-            && h != "127.0.0.1"
-            && h != "::1"
-            && h != "."
-            && h != "(local)"
-            && !h.starts_with("127.")
+        let h = self.host.trim().to_ascii_lowercase();
+        if h == "localhost" || h == "." || h == "(local)" {
+            return false;
+        }
+        let unbracketed = h.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+            return !ip.is_loopback();
+        }
+        true
     }
 
     pub fn validate_tls_policy(&self) -> Result<(), SqlConnectionError> {
@@ -268,15 +292,26 @@ pub async fn connect_with_options(
     options: &ConnectionOptions,
 ) -> Result<SqlServerClient, SqlConnectionError> {
     let config = options.to_tiberius_config()?;
-    let tcp = TcpStream::connect(config.get_addr())
-        .await
-        .map_err(SqlConnectionError::Network)?;
+    let connect_fut = async move {
+        let tcp = TcpStream::connect(config.get_addr())
+            .await
+            .map_err(SqlConnectionError::Network)?;
 
-    tcp.set_nodelay(true).map_err(SqlConnectionError::Network)?;
+        tcp.set_nodelay(true).map_err(SqlConnectionError::Network)?;
 
-    Client::connect(config, tcp.compat_write())
-        .await
-        .map_err(SqlConnectionError::Handshake)
+        Client::connect(config, tcp.compat_write())
+            .await
+            .map_err(SqlConnectionError::Handshake)
+    };
+
+    if let Some(timeout) = options.connection_timeout {
+        match tokio::time::timeout(timeout, connect_fut).await {
+            Ok(result) => result,
+            Err(_) => Err(SqlConnectionError::Timeout(timeout)),
+        }
+    } else {
+        connect_fut.await
+    }
 }
 
 pub async fn connect_sql_server(

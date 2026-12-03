@@ -1,10 +1,14 @@
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
 export type AgentTaskMode = 'plan_optimization' | 'sql_generation';
+export type ChatFeedbackRating = 'down' | 'up';
+export type ChatErrorKind = 'malformed' | 'offline' | 'rate_limit' | 'unknown';
 
 export interface ChatMessage {
   error?: string;
+  feedback?: ChatFeedbackRating;
   id: string;
+  malformedFallback?: boolean;
   model?: string;
   provider?: string;
   reconnected?: boolean;
@@ -18,6 +22,7 @@ export interface ChatMessage {
 export interface ChatState {
   activeRequestId: string | null;
   error: string | null;
+  errorKind: ChatErrorKind | null;
   messages: ChatMessage[];
   reconnecting: boolean;
   selectedTask: AgentTaskMode;
@@ -27,6 +32,7 @@ export interface ChatState {
 export const defaultChatState: ChatState = {
   activeRequestId: null,
   error: null,
+  errorKind: null,
   messages: [],
   reconnecting: false,
   selectedTask: 'sql_generation',
@@ -74,6 +80,7 @@ const chatSlice = createSlice({
       state.reconnecting = false;
       state.activeRequestId = action.payload.requestId;
       state.error = null;
+      state.errorKind = null;
 
       state.messages.push({
         id: action.payload.userMessageId,
@@ -128,7 +135,9 @@ const chatSlice = createSlice({
     completeAgentTurn(
       state,
       action: PayloadAction<{
+        error?: string;
         finalText?: string;
+        malformed?: boolean;
         model?: string;
         provider?: string;
         requestId: string;
@@ -144,25 +153,68 @@ const chatSlice = createSlice({
         target.streaming = false;
         if (action.payload.model) target.model = action.payload.model;
         if (action.payload.provider) target.provider = action.payload.provider;
+        if (action.payload.malformed) {
+          target.malformedFallback = true;
+          if (action.payload.error) {
+            target.error = action.payload.error;
+          }
+        }
       }
       state.streaming = false;
       state.reconnecting = false;
       state.activeRequestId = null;
+      if (action.payload.malformed) {
+        state.error =
+          action.payload.error ??
+          'A resposta do agente veio malformada. Aplicamos um fallback seguro.';
+        state.errorKind = 'malformed';
+      } else {
+        state.error = null;
+        state.errorKind = null;
+      }
     },
-    failAgentTurn(state, action: PayloadAction<{ error: string; requestId: string }>) {
+    failAgentTurn(
+      state,
+      action: PayloadAction<{ error: string; errorKind?: ChatErrorKind; requestId: string }>,
+    ) {
       if (state.activeRequestId !== action.payload.requestId) return;
       const target = state.messages[state.messages.length - 1];
       if (target && target.role === 'assistant') {
         target.streaming = false;
         target.error = action.payload.error;
         if (!target.text) {
-          target.text = `Erro ao consultar o agente: ${action.payload.error}`;
+          target.text = action.payload.error;
         }
       }
       state.streaming = false;
       state.reconnecting = false;
       state.activeRequestId = null;
       state.error = action.payload.error;
+      state.errorKind = action.payload.errorKind ?? 'unknown';
+    },
+    hydrateChatHistory(state, action: PayloadAction<ChatMessage[]>) {
+      if (state.streaming) return;
+      state.messages = action.payload.map((msg) => ({
+        ...msg,
+        sqlBlocks: msg.sqlBlocks.length > 0 ? msg.sqlBlocks : extractSqlBlocks(msg.text),
+        streaming: false,
+      }));
+    },
+    setMessageFeedback(
+      state,
+      action: PayloadAction<{ id: string; rating: ChatFeedbackRating | null }>,
+    ) {
+      const target = state.messages.find((msg) => msg.id === action.payload.id);
+      if (!target) return;
+      if (action.payload.rating === null) {
+        delete target.feedback;
+      } else {
+        target.feedback = action.payload.rating;
+      }
+    },
+    clearChatError(state) {
+      state.error = null;
+      state.errorKind = null;
     },
     setAgentTask(state, action: PayloadAction<AgentTaskMode>) {
       state.selectedTask = action.payload;
@@ -170,6 +222,7 @@ const chatSlice = createSlice({
     clearChatMessages(state) {
       state.messages = [];
       state.error = null;
+      state.errorKind = null;
       state.streaming = false;
       state.reconnecting = false;
       state.activeRequestId = null;
@@ -179,11 +232,14 @@ const chatSlice = createSlice({
 
 export const {
   appendAgentDelta,
+  clearChatError,
   clearChatMessages,
   completeAgentTurn,
   failAgentTurn,
+  hydrateChatHistory,
   setAgentReconnecting,
   setAgentTask,
+  setMessageFeedback,
   startAgentTurn,
 } = chatSlice.actions;
 

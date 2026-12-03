@@ -67,7 +67,7 @@ export function isLocalhostUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
   } catch {
     return false;
   }
@@ -79,6 +79,14 @@ export function assertUpstreamTls(baseUrl: string): void {
     parsed = new URL(baseUrl);
   } catch {
     throw new LlmProviderError(`URL de provedor LLM inválida: ${baseUrl}`, 'CONFIG', 500);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new LlmProviderError(
+      'Credenciais embutidas na URL do provedor LLM não são permitidas.',
+      'CONFIG',
+      500,
+    );
   }
 
   if (parsed.protocol === 'https:') {

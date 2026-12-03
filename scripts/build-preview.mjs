@@ -1,15 +1,16 @@
 import { spawnSync } from 'node:child_process';
 
-if (!process.env.TAURI_SIGNING_PRIVATE_KEY) {
+if (!process.env.TAURI_SIGNING_PRIVATE_KEY?.trim()) {
   console.error('TAURI_SIGNING_PRIVATE_KEY is required for a signed preview build.');
   process.exit(1);
 }
 
-const command = process.platform === 'win32' ? 'corepack.cmd' : 'corepack';
+const isWindows = process.platform === 'win32';
+const command = isWindows ? 'corepack.cmd' : 'corepack';
 const result = spawnSync(command, ['pnpm', '--filter', '@sequelei/desktop', 'build'], {
   env: process.env,
   stdio: 'inherit',
-  shell: false,
+  shell: isWindows,
 });
 
 if (result.error) {

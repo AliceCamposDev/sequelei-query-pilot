@@ -18,8 +18,10 @@
   --text-dim: var(--periwinkle);
   --text-faint: var(--lilac-ash);
   --accent: var(--soft-periwinkle);
+  --on-accent: var(--ink-black);
   --accent-soft: rgb(169 148 242 / 14%);
   --accent-line: rgb(169 148 242 / 45%);
+  --backdrop: rgb(11 8 20 / 72%);
   --success: var(--soft-periwinkle);
   --warning: var(--cotton-candy);
   --danger: var(--cotton-candy);
@@ -43,14 +45,23 @@
   --border-soft: #e5e1f2;
   --text: var(--midnight-violet);
   --text-dim: #4a3f6b;
-  --text-faint: var(--lilac-ash);
-  --accent: var(--soft-periwinkle);
-  --accent-soft: rgb(169 148 242 / 14%);
-  --accent-line: rgb(169 148 242 / 50%);
-  --syn-keyword: #6d4fd6;
-  --syn-string: #c9457a;
-  --syn-number: #5b4bb8;
-  --syn-comment: #8a7fa8;
+  --text-faint: #5c507a;
+  --accent: #5b3ec4;
+  --on-accent: #ffffff;
+  --accent-soft: rgb(91 62 196 / 12%);
+  --accent-line: rgb(91 62 196 / 45%);
+  --backdrop: rgb(23 17 40 / 48%);
+  --success: #5b3ec4;
+  --warning: #9e2455;
+  --danger: #a82055;
+  --info: #4a3f6b;
+  --syn-keyword: #5b3ec4;
+  --syn-string: #a82055;
+  --syn-number: #4a3b9c;
+  --syn-function: var(--midnight-violet);
+  --syn-comment: #5c507a;
+  --syn-operator: #5c507a;
+  --syn-nolock: #a82055;
 }
 
 @media (prefers-color-scheme: light) {
@@ -64,13 +75,22 @@
     --border-soft: #e5e1f2;
     --text: var(--midnight-violet);
     --text-dim: #4a3f6b;
-    --text-faint: var(--lilac-ash);
-    --accent: var(--soft-periwinkle);
-    --accent-soft: rgb(169 148 242 / 14%);
-    --accent-line: rgb(169 148 242 / 50%);
-    --syn-keyword: #6d4fd6;
-    --syn-string: #c9457a;
-    --syn-number: #5b4bb8;
-    --syn-comment: #8a7fa8;
+    --text-faint: #5c507a;
+    --accent: #5b3ec4;
+    --on-accent: #ffffff;
+    --accent-soft: rgb(91 62 196 / 12%);
+    --accent-line: rgb(91 62 196 / 45%);
+    --backdrop: rgb(23 17 40 / 48%);
+    --success: #5b3ec4;
+    --warning: #9e2455;
+    --danger: #a82055;
+    --info: #4a3f6b;
+    --syn-keyword: #5b3ec4;
+    --syn-string: #a82055;
+    --syn-number: #4a3b9c;
+    --syn-function: var(--midnight-violet);
+    --syn-comment: #5c507a;
+    --syn-operator: #5c507a;
+    --syn-nolock: #a82055;
   }
 }

@@ -5,5 +5,6 @@ export * from './highlighter';
 export * from './nolock-injector';
 export * from './prompt-builder';
 export * from './risk-classifier';
+export * from './sql-capabilities';
 export * from './sql-pipeline';
 export * from './sql-validator';

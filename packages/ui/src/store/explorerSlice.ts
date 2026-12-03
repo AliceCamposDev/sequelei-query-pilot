@@ -121,6 +121,9 @@ const explorerSlice = createSlice({
   reducers: {
     setNodes(state, action: PayloadAction<ExplorerNode[]>) {
       state.nodes = action.payload;
+      state.expandedIds = [];
+      state.loadingIds = [];
+      state.selectedId = null;
       state.error = null;
     },
     expandNode(state, action: PayloadAction<string>) {

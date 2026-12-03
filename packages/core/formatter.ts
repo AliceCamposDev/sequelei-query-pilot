@@ -53,19 +53,26 @@ export const FORMAT_RULES: readonly SqlFormatRule[] = [
   lowercaseDataTypesRule,
 ];
 
+export interface FormatSqlOptions {
+  lowercaseKeywords?: boolean;
+}
+
 /**
  * Formata uma consulta T-SQL aplicando normalização para minúsculas em keywords,
- * funções nativas e tipos, preservando identificadores e comentários com indentação
- * de 4 espaços. Não injeta `with (nolock)` (responsabilidade do `injectNolock`).
+ * funções nativas e tipos (quando `lowercaseKeywords !== false`), preservando
+ * identificadores e comentários com indentação de 4 espaços.
+ * Não injeta `with (nolock)` (responsabilidade do `injectNolock`).
  */
-export function formatSQL(sql: string): string {
+export function formatSQL(sql: string, options: FormatSqlOptions = {}): string {
   if (!sql.trim()) {
     return '';
   }
 
   let tokens: readonly Token[] = tokenize(sql);
-  for (const rule of FORMAT_RULES) {
-    tokens = rule(tokens);
+  if (options.lowercaseKeywords !== false) {
+    for (const rule of FORMAT_RULES) {
+      tokens = rule(tokens);
+    }
   }
 
   return renderFormattedTokens(tokens);
@@ -77,6 +84,8 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
   let parenDepth = 0;
   let inMultiColumnSelect = false;
   let expectingTopCount = false;
+  let topParenDepth: number | null = null;
+  let inJoinClause = false;
   let prevToken: Token | null = null;
 
   const pushCurrentLine = () => {
@@ -112,6 +121,10 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
     if (token.text === '(') {
       const attach = shouldAttachOpenParen(prevToken);
       currentLine += attach || currentLine.trim().length === 0 ? '(' : ' (';
+      if (parenDepth === 0 && expectingTopCount) {
+        topParenDepth = 1;
+        expectingTopCount = false;
+      }
       parenDepth += 1;
       prevToken = token;
       continue;
@@ -120,6 +133,13 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
     if (token.text === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
       currentLine += ')';
+      if (topParenDepth !== null && parenDepth === 0) {
+        topParenDepth = null;
+        if (inMultiColumnSelect && tokens[index + 1]?.text.toLowerCase() !== 'percent') {
+          pushCurrentLine();
+          currentLine = INDENT;
+        }
+      }
       prevToken = token;
       continue;
     }
@@ -129,9 +149,10 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
         if (currentLine.trim().length > 0) {
           pushCurrentLine();
         }
-        currentLine = 'select';
+        currentLine = token.text;
         inMultiColumnSelect = hasMultipleSelectColumns(tokens, index + 1);
         expectingTopCount = false;
+        inJoinClause = false;
 
         const nextToken = tokens[index + 1];
         if (
@@ -166,6 +187,20 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
         if (expectingTopCount) {
           currentLine += ` ${token.text}`;
           expectingTopCount = false;
+          if (tokens[index + 1]?.text.toLowerCase() !== 'percent') {
+            pushCurrentLine();
+            currentLine = INDENT;
+          }
+          prevToken = token;
+          continue;
+        }
+
+        if (
+          lower === 'percent' &&
+          prevToken &&
+          (prevToken.kind === 'number' || prevToken.text === ')')
+        ) {
+          currentLine += ` ${token.text}`;
           pushCurrentLine();
           currentLine = INDENT;
           prevToken = token;
@@ -184,6 +219,7 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
       if (token.kind === 'keyword' && isClauseBreakStart(tokens, index)) {
         inMultiColumnSelect = false;
         expectingTopCount = false;
+        inJoinClause = lower === 'join' || JOIN_MODIFIERS.has(lower);
         if (currentLine.trim().length > 0) {
           pushCurrentLine();
         }
@@ -192,18 +228,20 @@ function renderFormattedTokens(tokens: readonly Token[]): string {
         continue;
       }
 
-      if (token.kind === 'keyword' && lower === 'on') {
+      if (token.kind === 'keyword' && lower === 'on' && inJoinClause) {
         inMultiColumnSelect = false;
+        inJoinClause = false;
         if (currentLine.trim().length > 0) {
           pushCurrentLine();
         }
-        currentLine = `${INDENT}on`;
+        currentLine = `${INDENT}${token.text}`;
         prevToken = token;
         continue;
       }
 
       if (token.text === ';') {
         inMultiColumnSelect = false;
+        inJoinClause = false;
         currentLine += ';';
         pushCurrentLine();
         prevToken = token;

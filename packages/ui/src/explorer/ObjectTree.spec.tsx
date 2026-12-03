@@ -290,4 +290,77 @@ describe('ObjectTree', () => {
       'Descreva a tabela dbo.TBResultados e sugira consultas úteis.',
     );
   });
+
+  it('gera scripts reais CREATE TABLE / INSERT e oferece menu de contexto em colunas', () => {
+    const onGenerateScript = vi.fn();
+    const onInsertColumn = vi.fn();
+    const treeWithColumns: ExplorerNode[] = [
+      {
+        children: [
+          {
+            dataType: 'int',
+            database: 'Vendas',
+            hasChildren: false,
+            id: 'col-id',
+            isPrimaryKey: true,
+            kind: 'column',
+            label: 'PedidoID',
+            loaded: true,
+            schema: 'dbo',
+          },
+          {
+            dataType: 'decimal(10,2)',
+            database: 'Vendas',
+            hasChildren: false,
+            id: 'col-total',
+            isPrimaryKey: false,
+            kind: 'column',
+            label: 'Total',
+            loaded: true,
+            schema: 'dbo',
+          },
+        ],
+        database: 'Vendas',
+        hasChildren: true,
+        id: 'tbl-pedidos-cols',
+        kind: 'table',
+        label: 'Pedidos',
+        loaded: true,
+        schema: 'dbo',
+      },
+    ];
+
+    render(
+      <ObjectTree
+        defaultTop={250}
+        initialExpandedIds={['tbl-pedidos-cols']}
+        initialNodes={treeWithColumns}
+        onAskAi={vi.fn()}
+        onGenerateScript={onGenerateScript}
+        onInsertColumn={onInsertColumn}
+        onSelectTop1000={vi.fn()}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByText('Pedidos'));
+    expect(screen.getByRole('menuitem', { name: 'select top 250 *' })).not.toBeNull();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Gerar script CREATE TABLE' }));
+    expect(onGenerateScript).toHaveBeenCalledWith(
+      'CREATE dbo.Pedidos',
+      expect.stringContaining('create table [dbo].[Pedidos]'),
+    );
+    expect(onGenerateScript.mock.calls[0]?.[1]).toContain('[PedidoID] int not null primary key');
+
+    fireEvent.contextMenu(screen.getByText('Pedidos'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Gerar script INSERT' }));
+    expect(onGenerateScript).toHaveBeenLastCalledWith(
+      'INSERT dbo.Pedidos',
+      expect.stringContaining('insert into [dbo].[Pedidos] ([PedidoID], [Total])'),
+    );
+
+    // Menu de contexto em coluna
+    fireEvent.contextMenu(screen.getByText('Total'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Inserir coluna no editor' }));
+    expect(onInsertColumn).toHaveBeenCalledWith('[Total]');
+  });
 });

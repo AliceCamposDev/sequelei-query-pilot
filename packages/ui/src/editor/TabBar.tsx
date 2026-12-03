@@ -13,8 +13,8 @@ export interface TabBarProps {
 export function TabBar({ activeTabId, onAddTab, onCloseTab, onSelectTab, tabs }: TabBarProps) {
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
-  const handleClose = (tab: QueryTab, event: React.MouseEvent) => {
-    event.stopPropagation();
+  const confirmAndClose = (tab: QueryTab) => {
+    if (tabs.length <= 1) return;
     if (tab.dirty) {
       const confirmed = window.confirm(
         `A aba "${tab.title}" possui alterações não salvas. Deseja fechar mesmo assim?`,
@@ -22,6 +22,11 @@ export function TabBar({ activeTabId, onAddTab, onCloseTab, onSelectTab, tabs }:
       if (!confirmed) return;
     }
     onCloseTab(tab.id);
+  };
+
+  const handleClose = (tab: QueryTab, event: React.MouseEvent) => {
+    event.stopPropagation();
+    confirmAndClose(tab);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent, index: number) => {
@@ -55,10 +60,14 @@ export function TabBar({ activeTabId, onAddTab, onCloseTab, onSelectTab, tabs }:
         onSelectTab(target.id);
         tabRefs.current[target.id]?.focus();
       }
+    } else if (event.key === 'Delete' && tabs.length > 1) {
+      event.preventDefault();
+      const target = tabs[index];
+      if (target) confirmAndClose(target);
     }
   };
 
-  // Suporte a atalhos de teclado Ctrl+T / Ctrl+W / Ctrl+Tab
+  // Suporte a atalhos de teclado Ctrl+T / Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
       const isCtrlOrMeta = event.ctrlKey || event.metaKey;
@@ -68,6 +77,7 @@ export function TabBar({ activeTabId, onAddTab, onCloseTab, onSelectTab, tabs }:
         onAddTab();
       } else if (isCtrlOrMeta && event.key.toLowerCase() === 'w') {
         event.preventDefault();
+        if (tabs.length <= 1) return;
         const activeTab = tabs.find((t) => t.id === activeTabId);
         if (activeTab) {
           if (activeTab.dirty) {
@@ -82,7 +92,8 @@ export function TabBar({ activeTabId, onAddTab, onCloseTab, onSelectTab, tabs }:
         event.preventDefault();
         const currentIndex = tabs.findIndex((t) => t.id === activeTabId);
         if (currentIndex !== -1 && tabs.length > 1) {
-          const nextIndex = (currentIndex + 1) % tabs.length;
+          const step = event.shiftKey ? -1 : 1;
+          const nextIndex = (currentIndex + step + tabs.length) % tabs.length;
           const target = tabs[nextIndex];
           if (target) onSelectTab(target.id);
         }
@@ -93,52 +104,57 @@ export function TabBar({ activeTabId, onAddTab, onCloseTab, onSelectTab, tabs }:
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [activeTabId, onAddTab, onCloseTab, onSelectTab, tabs]);
 
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
+
   return (
-    <div className="editor-tabs" role="tablist" aria-label="Abas de consulta">
-      {tabs.map((tab, index) => {
-        const isSelected = tab.id === activeTabId;
-        return (
+    <div className="editor-tabs">
+      <div className="editor-tabs-list" role="tablist" aria-label="Abas de consulta">
+        {tabs.map((tab, index) => {
+          const isSelected = tab.id === activeTabId;
+          return (
+            <button
+              key={tab.id}
+              ref={(element) => {
+                tabRefs.current[tab.id] = element;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              tabIndex={isSelected ? 0 : -1}
+              onAuxClick={(event) => {
+                if (event.button === 1) {
+                  handleClose(tab, event);
+                }
+              }}
+              onClick={() => onSelectTab(tab.id)}
+              onKeyDown={(event) => handleKeyDown(event, index)}
+            >
+              <span>{tab.title}</span>
+              {tab.dirty && (
+                <span className="tab-dirty-indicator" aria-label="alterações não salvas">
+                  *
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {tabs.length > 1 && activeTab && (
+        <div className="editor-tabs-close-group" aria-label="Fechar aba ativa">
           <button
-            key={tab.id}
-            ref={(element) => {
-              tabRefs.current[tab.id] = element;
-            }}
             type="button"
-            role="tab"
-            aria-selected={isSelected}
-            tabIndex={isSelected ? 0 : -1}
-            onClick={() => onSelectTab(tab.id)}
-            onKeyDown={(event) => handleKeyDown(event, index)}
+            className="tab-close tab-close-active"
+            aria-label={`Fechar ${activeTab.title}`}
+            title={`Fechar ${activeTab.title} (Ctrl+W)`}
+            onClick={(event) => handleClose(activeTab, event)}
           >
-            <span>{tab.title}</span>
-            {tab.dirty && <span className="tab-dirty-indicator">*</span>}
-            {tabs.length > 1 && (
-              <span
-                role="button"
-                tabIndex={0}
-                className="tab-close"
-                aria-label={`Fechar ${tab.title}`}
-                onClick={(event) => handleClose(tab, event)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.stopPropagation();
-                    handleClose(tab, event as unknown as React.MouseEvent);
-                  }
-                }}
-              >
-                ×
-              </span>
-            )}
+            ×
           </button>
-        );
-      })}
-      <button
-        type="button"
-        role="button"
-        aria-label="Nova aba"
-        className="tab-add"
-        onClick={onAddTab}
-      >
+        </div>
+      )}
+
+      <button type="button" aria-label="Nova aba" className="tab-add" onClick={onAddTab}>
         +
       </button>
     </div>

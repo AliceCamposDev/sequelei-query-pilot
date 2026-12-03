@@ -1,26 +1,46 @@
-import {
-  buildPrompt,
-  classifyRisk,
-  DEFAULT_MAX_USER_MESSAGE_CHARS,
-  validateGeneratedSql,
-  type RiskAssessment,
-  type SchemaContext,
-  type SqlValidationIssue,
-} from '@sequelei/core';
-import { useEffect, useState } from 'react';
+import { buildPrompt, DEFAULT_MAX_USER_MESSAGE_CHARS, type SchemaContext } from '@sequelei/core';
+import { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { sendAgentMessageWithReconnect, type AgentStreamTransport } from '../services/agentChat';
+import {
+  classifyAgentError,
+  sendAgentMessageWithReconnect,
+  type AgentStreamTransport,
+} from '../services/agentChat';
+import {
+  clearChatHistoryCommand,
+  DEFAULT_CHAT_BACKUP_CONFIG,
+  loadChatBackupConfigCommand,
+  loadChatHistoryCommand,
+  runChatBackupCommand,
+  saveChatBackupConfigCommand,
+  saveChatMessageCommand,
+  setChatFeedbackCommand,
+  type ChatBackupConfig,
+} from '../services/chatHistory';
 import {
   appendAgentDelta,
+  clearChatError,
   clearChatMessages,
   completeAgentTurn,
+  extractSqlBlocks,
   failAgentTurn,
+  hydrateChatHistory,
   setAgentReconnecting,
   setAgentTask,
+  setMessageFeedback,
   startAgentTurn,
   type AgentTaskMode,
+  type ChatFeedbackRating,
+  type ChatMessage,
 } from '../store/chatSlice';
+import {
+  setChatBackupInterval,
+  setChatBackupMaxSize,
+  setChatBackupPath,
+} from '../store/preferencesSlice';
+
+import { SqlBlock } from './SqlBlock';
 
 import type { AppDispatch, RootState } from '../store/store';
 
@@ -36,10 +56,14 @@ export interface ChatPanelProps {
   activeSql?: string;
   draftMessage?: string;
   maxInputChars?: number;
+  onApplySql?: (sql: string) => void;
   onClearDraft?: () => void;
+  onExecuteSql?: (sql: string) => void;
   onInsertSql?: (sql: string) => void;
+  persistHistory?: boolean;
   retryDelayMs?: number;
   schema?: SchemaContext;
+  selectedTable?: string;
   transport?: AgentStreamTransport;
 }
 
@@ -47,58 +71,83 @@ const DEFAULT_SCHEMA: SchemaContext = {
   tables: [],
 };
 
-interface SqlBlockInspection {
-  errors: SqlValidationIssue[];
-  risk: RiskAssessment | null;
-  warnings: SqlValidationIssue[];
-}
-
-function inspectGeneratedSqlBlock(sqlBlock: string, schema: SchemaContext): SqlBlockInspection {
-  let risk: RiskAssessment | null = null;
-  try {
-    risk = classifyRisk(sqlBlock);
-  } catch {
-    risk = null;
-  }
-
-  const validation = validateGeneratedSql(sqlBlock, schema);
-  const errors =
-    schema.tables.length > 0
-      ? validation.errors
-      : validation.errors.filter(
-          (issue) => issue.code !== 'UNKNOWN_TABLE' && issue.code !== 'UNKNOWN_COLUMN',
-        );
-
-  return {
-    errors,
-    risk,
-    warnings: validation.warnings,
-  };
-}
-
-function formatRiskBadgeLabel(risk: RiskAssessment): string {
-  const levelLabel =
-    risk.level === 'high' ? 'Risco alto' : risk.level === 'medium' ? 'Risco médio' : 'Atenção';
-  return `${levelLabel} · ${risk.commandKind.toUpperCase()}`;
-}
+const QUICK_SUGGESTIONS = [
+  'Faturamento por cidade',
+  'Explique esta query',
+  'Corrija esta query',
+  'Reescreva como CTE',
+  'Detecte anti-patterns',
+];
 
 export function ChatPanel({
   activeSql,
   draftMessage,
   maxInputChars = DEFAULT_MAX_USER_MESSAGE_CHARS,
+  onApplySql,
   onClearDraft,
+  onExecuteSql,
   onInsertSql,
+  persistHistory = true,
   retryDelayMs,
   schema = DEFAULT_SCHEMA,
+  selectedTable,
   transport,
 }: ChatPanelProps) {
   const dispatch = useDispatch<AppDispatch>();
-  const { messages, reconnecting, selectedTask, streaming } = useSelector(
+  const { error, errorKind, messages, reconnecting, selectedTask, streaming } = useSelector(
     (state: RootState) => state.chat,
   );
+  const preferences = useSelector((state: RootState) => state.preferences);
   const [input, setInput] = useState('');
   const [truncationNotice, setTruncationNotice] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [backupConfig, setBackupConfig] = useState<ChatBackupConfig>(DEFAULT_CHAT_BACKUP_CONFIG);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  const applyHandler = onApplySql ?? onInsertSql;
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Mantém o painel de backup sincronizado com alterações feitas na tela <Settings>
+  useEffect(() => {
+    if (!preferences) return;
+    setBackupConfig((prev) => ({
+      ...prev,
+      folder: preferences.chatBackupPath,
+      intervalMinutes: preferences.chatBackupInterval,
+      maxBytes: preferences.chatBackupMaxSize,
+    }));
+  }, [preferences]);
+
+  useEffect(() => {
+    if (!persistHistory) return;
+    let active = true;
+    void loadChatHistoryCommand()
+      .then((restored) => {
+        if (active && restored.length > 0) {
+          dispatch(hydrateChatHistory(restored));
+        }
+      })
+      .catch(() => undefined);
+
+    void loadChatBackupConfigCommand()
+      .then((cfg) => {
+        if (active) {
+          setBackupConfig(cfg);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [dispatch, persistHistory]);
 
   useEffect(() => {
     if (draftMessage && draftMessage.trim().length > 0) {
@@ -141,6 +190,20 @@ export function ChatPanel({
     }
   };
 
+  const persistMessage = async (message: ChatMessage) => {
+    if (!persistHistory) return;
+    try {
+      const report = await saveChatMessageCommand(message);
+      if (report) {
+        setBackupNotice(
+          `Backup automático criado (${report.messageCount} msgs) em ${report.filePath}.`,
+        );
+      }
+    } catch {
+      // Falha silenciosa na persistência auxiliar não deve interromper o chat
+    }
+  };
+
   const handleSend = async () => {
     const trimmed = input.trim();
     if (!trimmed || streaming) return;
@@ -148,6 +211,7 @@ export function ChatPanel({
     const requestId = nextChatId('agent-req');
     const userMessageId = nextChatId('chat-u');
     const assistantMessageId = nextChatId('chat-a');
+    const timestamp = new Date().toTimeString().slice(0, 8);
 
     const history = messages.map((msg) => ({
       content: msg.text,
@@ -160,6 +224,7 @@ export function ChatPanel({
       maxUserMessageChars: maxInputChars,
       mode: selectedTask,
       schema,
+      ...(selectedTable?.trim() ? { selectedTable: selectedTable.trim() } : {}),
       userMessage: trimmed,
     });
 
@@ -184,6 +249,20 @@ export function ChatPanel({
       }),
     );
     setInput('');
+    setConfirmClearOpen(false);
+
+    void persistMessage({
+      id: userMessageId,
+      role: 'user',
+      sqlBlocks: extractSqlBlocks(trimmed),
+      text: trimmed,
+      timestamp,
+    });
+
+    let hadReconnect = false;
+    activeAbortRef.current?.abort();
+    const abortController = new AbortController();
+    activeAbortRef.current = abortController;
 
     try {
       const result = await sendAgentMessageWithReconnect(
@@ -195,6 +274,7 @@ export function ChatPanel({
         },
         {
           onDelta: (chunk, replaceText) => {
+            if (abortController.signal.aborted) return;
             if (chunk.delta) {
               dispatch(
                 appendAgentDelta({
@@ -208,40 +288,123 @@ export function ChatPanel({
             }
           },
           onReconnect: () => {
+            if (abortController.signal.aborted) return;
+            hadReconnect = true;
             dispatch(setAgentReconnecting({ reconnecting: true, requestId }));
           },
         },
         {
           ...(retryDelayMs !== undefined ? { retryDelayMs } : {}),
+          signal: abortController.signal,
           ...(transport ? { transport } : {}),
         },
       );
 
+      if (abortController.signal.aborted) {
+        return;
+      }
+
+      const malformedWarning = result.malformed
+        ? 'A resposta recebida do modelo veio malformada. Aplicamos um fallback seguro.'
+        : undefined;
+
       dispatch(
         completeAgentTurn({
+          ...(malformedWarning ? { error: malformedWarning } : {}),
           finalText: result.text,
+          ...(result.malformed ? { malformed: true } : {}),
           model: result.model,
           provider: result.provider,
           requestId,
         }),
       );
+
+      void persistMessage({
+        ...(malformedWarning ? { error: malformedWarning } : {}),
+        id: assistantMessageId,
+        model: result.model,
+        provider: result.provider,
+        ...(hadReconnect ? { reconnected: true } : {}),
+        role: 'assistant',
+        sqlBlocks: extractSqlBlocks(result.text),
+        text: result.text,
+        timestamp,
+      });
     } catch (err) {
+      if (abortController.signal.aborted) {
+        return;
+      }
+      const classified = classifyAgentError(err);
       dispatch(
         failAgentTurn({
-          error: err instanceof Error ? err.message : String(err),
+          error: classified.userMessage,
+          errorKind: classified.kind,
           requestId,
         }),
       );
+
+      void persistMessage({
+        error: classified.userMessage,
+        id: assistantMessageId,
+        role: 'assistant',
+        sqlBlocks: [],
+        text: classified.userMessage,
+        timestamp,
+      });
+    } finally {
+      if (activeAbortRef.current === abortController) {
+        activeAbortRef.current = null;
+      }
     }
   };
 
-  const handleCopySql = (sql: string, key: string) => {
-    void navigator.clipboard?.writeText(sql).catch(() => undefined);
-    setCopiedKey(key);
-    setTimeout(() => {
-      setCopiedKey((current) => (current === key ? null : current));
-    }, 1200);
+  const handleFeedback = (
+    messageId: string,
+    current: ChatFeedbackRating | undefined,
+    next: ChatFeedbackRating,
+  ) => {
+    const resolved: ChatFeedbackRating | null = current === next ? null : next;
+    dispatch(setMessageFeedback({ id: messageId, rating: resolved }));
+    if (persistHistory) {
+      void setChatFeedbackCommand(messageId, resolved).catch(() => undefined);
+    }
   };
+
+  const handleConfirmClear = () => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    dispatch(clearChatMessages());
+    setConfirmClearOpen(false);
+    setBackupNotice(null);
+    if (persistHistory) {
+      void clearChatHistoryCommand().catch(() => undefined);
+    }
+  };
+
+  const handleSaveBackupConfig = async (event: React.FormEvent) => {
+    event.preventDefault();
+    try {
+      const saved = await saveChatBackupConfigCommand(backupConfig);
+      setBackupConfig(saved);
+      dispatch(setChatBackupInterval(saved.intervalMinutes));
+      dispatch(setChatBackupMaxSize(saved.maxBytes));
+      dispatch(setChatBackupPath(saved.folder));
+      setBackupNotice('Configuração de backup salva.');
+    } catch (err) {
+      setBackupNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRunBackupNow = async () => {
+    try {
+      const report = await runChatBackupCommand();
+      setBackupNotice(`Backup salvo (${report.messageCount} msgs) em ${report.filePath}.`);
+    } catch (err) {
+      setBackupNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const hasActiveSql = Boolean(activeSql && activeSql.trim().length > 0);
 
   return (
     <aside className="panel chat-panel" aria-label="Assistente de IA" data-testid="chat-panel">
@@ -250,10 +413,112 @@ export function ChatPanel({
           <span className="panel-eyebrow">ASSISTENTE</span>
           <h2>Pergunte à IA</h2>
         </div>
-        <button type="button" onClick={() => dispatch(clearChatMessages())}>
-          Limpar
-        </button>
+        <div className="chat-header-actions">
+          <button
+            type="button"
+            aria-expanded={backupOpen}
+            aria-label="Configurar backup do chat"
+            onClick={() => setBackupOpen((open) => !open)}
+          >
+            Backup
+          </button>
+          <button
+            type="button"
+            disabled={messages.length === 0}
+            onClick={() => setConfirmClearOpen(true)}
+          >
+            Limpar conversa
+          </button>
+        </div>
       </div>
+
+      {confirmClearOpen && (
+        <div
+          className="chat-clear-confirm"
+          data-testid="chat-clear-confirm"
+          role="alertdialog"
+          aria-label="Confirmar limpeza da conversa"
+        >
+          <span>Deseja limpar todo o histórico desta conversa?</span>
+          <div className="chat-clear-confirm-actions">
+            <button type="button" onClick={() => setConfirmClearOpen(false)}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="chat-clear-confirm-danger"
+              onClick={handleConfirmClear}
+            >
+              Confirmar limpeza
+            </button>
+          </div>
+        </div>
+      )}
+
+      {backupOpen && (
+        <form
+          className="chat-backup-panel"
+          data-testid="chat-backup-panel"
+          onSubmit={(event) => void handleSaveBackupConfig(event)}
+        >
+          <label className="chat-backup-checkbox">
+            <input
+              type="checkbox"
+              checked={backupConfig.enabled}
+              onChange={(event) =>
+                setBackupConfig((prev) => ({ ...prev, enabled: event.target.checked }))
+              }
+            />
+            <span>Backup automático ativo</span>
+          </label>
+          <div className="chat-backup-grid">
+            <label>
+              <span>Intervalo (min)</span>
+              <input
+                type="number"
+                min={1}
+                value={backupConfig.intervalMinutes}
+                onChange={(event) =>
+                  setBackupConfig((prev) => ({
+                    ...prev,
+                    intervalMinutes: Number(event.target.value) || 1,
+                  }))
+                }
+              />
+            </label>
+            <label>
+              <span>Tamanho máx. (bytes)</span>
+              <input
+                type="number"
+                min={512}
+                value={backupConfig.maxBytes}
+                onChange={(event) =>
+                  setBackupConfig((prev) => ({
+                    ...prev,
+                    maxBytes: Number(event.target.value) || 512,
+                  }))
+                }
+              />
+            </label>
+          </div>
+          <label className="chat-backup-folder">
+            <span>Pasta relativa</span>
+            <input
+              type="text"
+              value={backupConfig.folder}
+              onChange={(event) =>
+                setBackupConfig((prev) => ({ ...prev, folder: event.target.value }))
+              }
+            />
+          </label>
+          <div className="chat-backup-actions">
+            <button type="submit">Salvar backup</button>
+            <button type="button" onClick={() => void handleRunBackupNow()}>
+              Backup agora
+            </button>
+          </div>
+        </form>
+      )}
 
       <div className="chat-mode-bar">
         <label className="chat-mode-label">
@@ -268,7 +533,74 @@ export function ChatPanel({
             <option value="plan_optimization">Otimizar plano (Gemini Pro)</option>
           </select>
         </label>
+
+        <div
+          className="chat-context-chips"
+          aria-label="Contexto enviado para a IA"
+          data-testid="chat-context-chips"
+        >
+          {schema.database && (
+            <span className="chat-context-chip" data-testid="chat-context-chip-database">
+              Banco: {schema.database}
+            </span>
+          )}
+          {selectedTable?.trim() && (
+            <span
+              className="chat-context-chip chat-context-chip-accent"
+              data-testid="chat-context-chip-selected-table"
+            >
+              Tabela: {selectedTable.trim()}
+            </span>
+          )}
+          {schema.tables.length > 0 && (
+            <span className="chat-context-chip" data-testid="chat-context-chip-schema">
+              {schema.tables.length === 1
+                ? '1 tabela no schema'
+                : `${schema.tables.length} tabelas no schema`}
+            </span>
+          )}
+          {hasActiveSql && (
+            <span className="chat-context-chip" data-testid="chat-context-chip-sql">
+              SQL ativo
+            </span>
+          )}
+          {messages.length > 0 && (
+            <span className="chat-context-chip" data-testid="chat-context-chip-history">
+              {messages.length} msg no histórico
+            </span>
+          )}
+          {!schema.database &&
+            !selectedTable?.trim() &&
+            schema.tables.length === 0 &&
+            !hasActiveSql && (
+              <span className="chat-context-chip chat-context-chip-muted">Sem contexto ativo</span>
+            )}
+        </div>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="chat-error-banner"
+          data-error-kind={errorKind ?? 'unknown'}
+          data-testid="chat-error-banner"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            aria-label="Fechar aviso de erro"
+            onClick={() => dispatch(clearChatError())}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {backupNotice && (
+        <p role="status" className="chat-backup-notice" data-testid="chat-backup-notice">
+          {backupNotice}
+        </p>
+      )}
 
       <div className="chat-body">
         {messages.length === 0 ? (
@@ -310,87 +642,39 @@ export function ChatPanel({
 
                 {item.sqlBlocks.length > 0 && (
                   <div className="chat-sql-blocks">
-                    {item.sqlBlocks.map((sqlBlock, blockIdx) => {
-                      const blockKey = `${item.id}-sql-${blockIdx}`;
-                      const inspection = inspectGeneratedSqlBlock(sqlBlock, schema);
-                      const hasRisk = Boolean(
-                        inspection.risk &&
-                        (inspection.risk.commandKind !== 'read' ||
-                          inspection.risk.level !== 'none'),
-                      );
-                      const riskSeverityClass =
-                        inspection.risk?.level === 'high'
-                          ? 'chat-sql-block-risk-high'
-                          : inspection.risk?.level === 'medium' || inspection.errors.length > 0
-                            ? 'chat-sql-block-risk-medium'
-                            : '';
-
-                      return (
-                        <div
-                          key={blockKey}
-                          className={`chat-sql-block ${riskSeverityClass}`.trim()}
-                          data-risk-level={inspection.risk?.level ?? 'unknown'}
-                          data-testid="chat-sql-block"
-                        >
-                          <div className="chat-sql-block-header">
-                            <div className="chat-sql-block-title">
-                              <span>SQL</span>
-                              {hasRisk && inspection.risk && (
-                                <span
-                                  className={`chat-sql-risk-badge chat-sql-risk-${inspection.risk.level}`}
-                                  data-testid="chat-sql-risk-badge"
-                                >
-                                  {formatRiskBadgeLabel(inspection.risk)}
-                                </span>
-                              )}
-                            </div>
-                            <div className="chat-sql-block-actions">
-                              <button
-                                type="button"
-                                onClick={() => handleCopySql(sqlBlock, blockKey)}
-                              >
-                                {copiedKey === blockKey ? 'Copiado' : 'Copiar'}
-                              </button>
-                              {onInsertSql && (
-                                <button type="button" onClick={() => onInsertSql(sqlBlock)}>
-                                  Abrir no editor
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          {(inspection.errors.length > 0 ||
-                            inspection.warnings.length > 0 ||
-                            (inspection.risk && inspection.risk.commandKind !== 'read')) && (
-                            <ul
-                              className="chat-sql-validation-list"
-                              data-testid="chat-sql-validation-warnings"
-                            >
-                              {inspection.risk && inspection.risk.commandKind !== 'read' && (
-                                <li className="chat-sql-validation-risk">
-                                  {inspection.risk.reason}
-                                </li>
-                              )}
-                              {inspection.errors.map((issue, idx) => (
-                                <li key={`err-${idx}`} className="chat-sql-validation-error">
-                                  {issue.message}
-                                </li>
-                              ))}
-                              {inspection.warnings.map((issue, idx) => (
-                                <li key={`warn-${idx}`} className="chat-sql-validation-warning">
-                                  {issue.message}
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-
-                          <pre>
-                            <code>{sqlBlock}</code>
-                          </pre>
-                        </div>
-                      );
-                    })}
+                    {item.sqlBlocks.map((sqlBlock, blockIdx) => (
+                      <SqlBlock
+                        key={`${item.id}-sql-${blockIdx}`}
+                        {...(applyHandler ? { onApply: applyHandler } : {})}
+                        {...(onExecuteSql ? { onExecute: onExecuteSql } : {})}
+                        schema={schema}
+                        sql={sqlBlock}
+                      />
+                    ))}
                   </div>
+                )}
+
+                {item.role === 'assistant' && !item.streaming && (
+                  <footer className="chat-message-feedback" data-testid="chat-feedback-bar">
+                    <button
+                      type="button"
+                      className={`chat-feedback-btn ${item.feedback === 'up' ? 'chat-feedback-active' : ''}`}
+                      aria-label="Gostei da resposta"
+                      aria-pressed={item.feedback === 'up'}
+                      onClick={() => handleFeedback(item.id, item.feedback, 'up')}
+                    >
+                      👍
+                    </button>
+                    <button
+                      type="button"
+                      className={`chat-feedback-btn ${item.feedback === 'down' ? 'chat-feedback-active' : ''}`}
+                      aria-label="Não gostei da resposta"
+                      aria-pressed={item.feedback === 'down'}
+                      onClick={() => handleFeedback(item.id, item.feedback, 'down')}
+                    >
+                      👎
+                    </button>
+                  </footer>
                 )}
               </article>
             ))}
@@ -398,12 +682,11 @@ export function ChatPanel({
         )}
 
         <div className="chat-suggestions">
-          <button type="button" onClick={() => handleInputChange('Faturamento por cidade')}>
-            Faturamento por cidade
-          </button>
-          <button type="button" onClick={() => handleInputChange('Explique esta query')}>
-            Explique esta query
-          </button>
+          {QUICK_SUGGESTIONS.map((suggestion) => (
+            <button key={suggestion} type="button" onClick={() => handleInputChange(suggestion)}>
+              {suggestion}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -426,7 +709,7 @@ export function ChatPanel({
           onChange={(event) => handleInputChange(event.target.value)}
           onPaste={handleInputPaste}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey) {
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
               void handleSend();
             }

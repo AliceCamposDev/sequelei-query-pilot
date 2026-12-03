@@ -133,17 +133,22 @@ export async function saveQueryCommand(
       : payload.id?.trim() || `sq-local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   const existingVersions = versionsMap[id] ?? [];
-  const nextVersionNumber = (existingVersions[0]?.versionNumber ?? 0) + 1;
-  const newVersion: SavedQueryVersionDto = {
-    createdAt: now,
-    id: Date.now() + nextVersionNumber,
-    savedQueryId: id,
-    sql,
-    versionNumber: nextVersionNumber,
-  };
-  const nextVersions = [newVersion, ...existingVersions].slice(0, MAX_SAVED_QUERY_VERSIONS);
-  versionsMap[id] = nextVersions;
-  writeLocalVersions(versionsMap);
+  const existingItem = existingIndex >= 0 ? items[existingIndex] : undefined;
+  const sqlChanged = !existingItem || existingItem.sql !== sql || existingVersions.length === 0;
+  let nextVersions = existingVersions;
+  if (sqlChanged) {
+    const nextVersionNumber = (existingVersions[0]?.versionNumber ?? 0) + 1;
+    const newVersion: SavedQueryVersionDto = {
+      createdAt: now,
+      id: Date.now() + nextVersionNumber,
+      savedQueryId: id,
+      sql,
+      versionNumber: nextVersionNumber,
+    };
+    nextVersions = [newVersion, ...existingVersions].slice(0, MAX_SAVED_QUERY_VERSIONS);
+    versionsMap[id] = nextVersions;
+    writeLocalVersions(versionsMap);
+  }
 
   const saved: SavedQueryDto = {
     createdAt: existingIndex >= 0 ? items[existingIndex]!.createdAt : now,
@@ -180,6 +185,13 @@ export async function deleteSavedQueryCommand(
   writeLocalVersions(versionsMap);
 }
 
+export interface DiffLine {
+  newLine?: number;
+  oldLine?: number;
+  text: string;
+  type: 'added' | 'context' | 'removed';
+}
+
 export async function listSavedQueryVersionsCommand(
   id: string,
   invoke?: SavedQueriesInvoker,
@@ -189,4 +201,141 @@ export async function listSavedQueryVersionsCommand(
     return resolved<SavedQueryVersionDto[]>('list_saved_query_versions', { id });
   }
   return readLocalVersions()[id] ?? [];
+}
+
+export async function renameSavedQueryCommand(
+  query: SavedQueryDto,
+  newName: string,
+  invoke?: SavedQueriesInvoker,
+): Promise<SavedQueryDto> {
+  const trimmed = newName.trim();
+  if (!trimmed) {
+    throw new Error('Informe um novo nome válido para a query.');
+  }
+  return saveQueryCommand(
+    {
+      ...(query.description ? { description: query.description } : {}),
+      ...(query.folder ? { folder: query.folder } : {}),
+      id: query.id,
+      name: trimmed,
+      sql: query.sql,
+    },
+    invoke,
+  );
+}
+
+export async function duplicateSavedQueryCommand(
+  query: SavedQueryDto,
+  invoke?: SavedQueriesInvoker,
+): Promise<SavedQueryDto> {
+  return saveQueryCommand(
+    {
+      ...(query.description ? { description: query.description } : {}),
+      ...(query.folder ? { folder: query.folder } : {}),
+      name: `${query.name} (cópia)`,
+      sql: query.sql,
+    },
+    invoke,
+  );
+}
+
+export async function moveSavedQueryFolderCommand(
+  query: SavedQueryDto,
+  newFolder: string | null,
+  invoke?: SavedQueriesInvoker,
+): Promise<SavedQueryDto> {
+  const folder = newFolder?.trim();
+  return saveQueryCommand(
+    {
+      ...(query.description ? { description: query.description } : {}),
+      ...(folder ? { folder } : {}),
+      id: query.id,
+      name: query.name,
+      sql: query.sql,
+    },
+    invoke,
+  );
+}
+
+export async function restoreSavedQueryVersionCommand(
+  query: SavedQueryDto,
+  version: SavedQueryVersionDto,
+  invoke?: SavedQueriesInvoker,
+): Promise<SavedQueryDto> {
+  return saveQueryCommand(
+    {
+      ...(query.description ? { description: query.description } : {}),
+      ...(query.folder ? { folder: query.folder } : {}),
+      id: query.id,
+      name: query.name,
+      sql: version.sql,
+    },
+    invoke,
+  );
+}
+
+export function filterSavedQueries(
+  items: readonly SavedQueryDto[],
+  search: string,
+): SavedQueryDto[] {
+  const term = search.trim().toLowerCase();
+  if (!term) return [...items];
+
+  return items.filter((query) => {
+    return (
+      query.name.toLowerCase().includes(term) ||
+      query.sql.toLowerCase().includes(term) ||
+      (query.folder?.toLowerCase().includes(term) ?? false) ||
+      (query.description?.toLowerCase().includes(term) ?? false)
+    );
+  });
+}
+
+/**
+ * Calcula diff simples linha a linha (LCS) entre duas versões de SQL.
+ */
+export function computeSimpleLineDiff(beforeSql: string, afterSql: string): DiffLine[] {
+  const beforeLines = beforeSql.replace(/\r\n/g, '\n').split('\n');
+  const afterLines = afterSql.replace(/\r\n/g, '\n').split('\n');
+  const m = beforeLines.length;
+  const n = afterLines.length;
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (beforeLines[i] === afterLines[j]) {
+        dp[i]![j] = (dp[i + 1]?.[j + 1] ?? 0) + 1;
+      } else {
+        dp[i]![j] = Math.max(dp[i + 1]?.[j] ?? 0, dp[i]?.[j + 1] ?? 0);
+      }
+    }
+  }
+
+  const diff: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (beforeLines[i] === afterLines[j]) {
+      diff.push({ newLine: j + 1, oldLine: i + 1, text: beforeLines[i]!, type: 'context' });
+      i += 1;
+      j += 1;
+    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+      diff.push({ oldLine: i + 1, text: beforeLines[i]!, type: 'removed' });
+      i += 1;
+    } else {
+      diff.push({ newLine: j + 1, text: afterLines[j]!, type: 'added' });
+      j += 1;
+    }
+  }
+
+  while (i < m) {
+    diff.push({ oldLine: i + 1, text: beforeLines[i]!, type: 'removed' });
+    i += 1;
+  }
+  while (j < n) {
+    diff.push({ newLine: j + 1, text: afterLines[j]!, type: 'added' });
+    j += 1;
+  }
+
+  return diff;
 }

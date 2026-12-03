@@ -118,7 +118,9 @@ describe('Testes de estresse e marcação de produção (Dias 60–62)', () => {
 
     const viewport = screen.getByTestId('result-grid');
     expect(mountMs).toBeLessThan(1500);
-    expect(viewport.querySelectorAll('[data-testid="result-grid-row"]').length).toBeLessThan(60);
+    const initialRenderedRows = viewport.querySelectorAll('.result-grid-row').length;
+    expect(initialRenderedRows).toBeGreaterThan(0);
+    expect(initialRenderedRows).toBeLessThan(60);
 
     // Percorre o grid até o final em 20 saltos medindo fluidez
     const steps = 20;
@@ -130,7 +132,9 @@ describe('Testes de estresse e marcação de produção (Dias 60–62)', () => {
     const avgFrameMs = (performance.now() - scrollStart) / steps;
 
     expect(avgFrameMs).toBeLessThan(50);
-    expect(viewport.querySelectorAll('[data-testid="result-grid-row"]').length).toBeLessThan(60);
+    const finalRenderedRows = viewport.querySelectorAll('.result-grid-row').length;
+    expect(finalRenderedRows).toBeGreaterThan(0);
+    expect(finalRenderedRows).toBeLessThan(60);
   });
 
   it('suporta 1.000 execuções seguidas sem vazar memória ou acumular mensagens sem limite', () => {

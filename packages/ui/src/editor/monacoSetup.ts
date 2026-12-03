@@ -37,8 +37,8 @@ export function configureMonaco(monaco: typeof Monaco) {
     base: 'vs-dark',
     colors: {
       'editor.background': '#0b0814',
+      'editor.foreground': '#e9e3f0',
       'editorCursor.foreground': '#a994f2',
-      editorForeground: '#e9e3f0',
       'editorLineNumber.foreground': '#9f93ae',
     },
     inherit: true,
@@ -57,19 +57,19 @@ export function configureMonaco(monaco: typeof Monaco) {
     base: 'vs',
     colors: {
       'editor.background': '#ffffff',
-      'editorCursor.foreground': '#a994f2',
-      editorForeground: '#171128',
-      'editorLineNumber.foreground': '#9f93ae',
+      'editor.foreground': '#171128',
+      'editorCursor.foreground': '#5b3ec4',
+      'editorLineNumber.foreground': '#5c507a',
     },
     inherit: true,
     rules: [
-      { foreground: '6d4fd6', token: 'keyword' },
-      { foreground: 'c9457a', token: 'string' },
-      { foreground: '5b4bb8', token: 'number' },
-      { foreground: '8a7fa8', token: 'comment' },
+      { foreground: '5b3ec4', token: 'keyword' },
+      { foreground: 'a82055', token: 'string' },
+      { foreground: '4a3b9c', token: 'number' },
+      { foreground: '5c507a', token: 'comment' },
       { foreground: '171128', token: 'function' },
-      { foreground: '8a7fa8', token: 'operator' },
-      { foreground: 'c9457a', token: 'nolock' },
+      { foreground: '5c507a', token: 'operator' },
+      { foreground: 'a82055', token: 'nolock' },
     ],
   });
 
@@ -78,8 +78,8 @@ export function configureMonaco(monaco: typeof Monaco) {
     base: 'vs-dark',
     colors: {
       'editor.background': '#0b0814',
+      'editor.foreground': '#e9e3f0',
       'editorCursor.foreground': '#a994f2',
-      editorForeground: '#e9e3f0',
       'editorLineNumber.foreground': '#9f93ae',
     },
     inherit: true,
@@ -89,6 +89,7 @@ export function configureMonaco(monaco: typeof Monaco) {
       { foreground: 'acaad1', token: 'number' },
       { foreground: '9f93ae', token: 'comment' },
       { foreground: 'e9e3f0', token: 'function' },
+      { foreground: '9f93ae', token: 'operator' },
       { foreground: 'fc97b6', token: 'nolock' },
     ],
   });

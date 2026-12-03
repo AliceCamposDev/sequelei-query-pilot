@@ -22,18 +22,30 @@ describe('preferencesSync', () => {
     expect(calls).toEqual([{ command: 'save_preference', key: 'theme', value: 'light' }]);
   });
 
-  it('carrega e converte preferências persistidas', async () => {
+  it('carrega e converte preferências persistidas (camelCase e snake_case do DRG)', async () => {
     const invoke = async () => ({
-      applyNolock: 'false',
-      defaultTop: '500',
-      queryTimeoutMs: '15000',
+      apply_nolock: 'false',
+      chat_backup_interval: '30',
+      chat_backup_max_size: '2048',
+      chat_backup_path: 'backups-chat',
+      default_top: '500',
+      log_retention_days: '14',
+      log_rotation_size: '5242880',
+      lowercase_keywords: 'false',
+      query_timeout_ms: '15000',
       theme: 'light',
     });
     const preferences = await loadPreferences(invoke);
 
     expect(preferences).toEqual({
       applyNolock: false,
+      chatBackupInterval: 30,
+      chatBackupMaxSize: 2048,
+      chatBackupPath: 'backups-chat',
       defaultTop: 500,
+      logRetentionDays: 14,
+      logRotationSize: 5_242_880,
+      lowercaseKeywords: false,
       queryTimeoutMs: 15000,
       theme: 'light',
     });

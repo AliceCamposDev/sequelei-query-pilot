@@ -108,6 +108,13 @@ function parseChatRequest(
         throw new LlmProviderError('Mensagem inválida em messages[].', 'UPSTREAM', 400);
       }
       const entry = item as Record<string, unknown>;
+      if (entry.role !== undefined && entry.role !== 'user' && entry.role !== 'assistant') {
+        throw new LlmProviderError(
+          "Campo role em messages[] deve ser 'user' ou 'assistant'.",
+          'UPSTREAM',
+          400,
+        );
+      }
       const role = entry.role === 'assistant' ? 'assistant' : 'user';
       const content = typeof entry.content === 'string' ? entry.content.trim() : '';
       if (!content) {
@@ -156,9 +163,13 @@ function parseChatRequest(
     if (
       typeof body.maxOutputTokens !== 'number' ||
       !Number.isFinite(body.maxOutputTokens) ||
-      body.maxOutputTokens <= 0
+      Math.floor(body.maxOutputTokens) < 1
     ) {
-      throw new LlmProviderError('maxOutputTokens deve ser um número positivo.', 'UPSTREAM', 400);
+      throw new LlmProviderError(
+        'maxOutputTokens deve ser um inteiro positivo (>= 1).',
+        'UPSTREAM',
+        400,
+      );
     }
     maxOutputTokens = Math.min(Math.floor(body.maxOutputTokens), policy.hardMaxOutputTokens);
   }
@@ -176,6 +187,17 @@ function parseChatRequest(
     temperature = body.temperature;
   }
 
+  if (
+    body.task !== undefined &&
+    body.task !== 'sql_generation' &&
+    body.task !== 'plan_optimization'
+  ) {
+    throw new LlmProviderError(
+      "task inválida. Use 'sql_generation' ou 'plan_optimization'.",
+      'UPSTREAM',
+      400,
+    );
+  }
   const task: LlmTask = body.task === 'plan_optimization' ? 'plan_optimization' : 'sql_generation';
 
   return {
@@ -336,7 +358,16 @@ export function createAgentProxyHandler(options: AgentProxyServerOptions): Agent
     }
 
     const estimatedInputTokens = Math.max(1, Math.ceil(inputChars / 4));
-    const budget = dailyBudget.reserve(estimatedInputTokens);
+    const remainingDailyTokens = dailyBudget.getRemainingTokens();
+    const requestedMaxOutput = chatRequest.maxOutputTokens ?? defaultMaxOutputTokens;
+    const effectiveMaxOutput = Math.min(
+      requestedMaxOutput,
+      Math.max(1, remainingDailyTokens - estimatedInputTokens),
+    );
+    chatRequest = { ...chatRequest, maxOutputTokens: effectiveMaxOutput };
+
+    const totalReservedTokens = estimatedInputTokens + effectiveMaxOutput;
+    const budget = dailyBudget.reserve(totalReservedTokens);
     if (!budget.allowed) {
       return jsonResponse(
         429,
@@ -375,22 +406,27 @@ export function createAgentProxyHandler(options: AgentProxyServerOptions): Agent
     if (pathname === '/v1/chat') {
       try {
         const result = await options.provider.generate(chatRequest, controller.signal);
-        const outputTokens = result.usage?.outputTokens ?? Math.ceil(result.text.length / 4);
-        const inputDelta = Math.max(
-          0,
-          (result.usage?.inputTokens ?? estimatedInputTokens) - estimatedInputTokens,
-        );
-        dailyBudget.recordAdditionalTokens(outputTokens + inputDelta);
+        const actualOutputTokens = result.usage?.outputTokens ?? Math.ceil(result.text.length / 4);
+        const actualInputTokens = result.usage?.inputTokens ?? estimatedInputTokens;
+        const actualTotal = actualInputTokens + actualOutputTokens;
+        if (actualTotal > totalReservedTokens) {
+          dailyBudget.recordAdditionalTokens(actualTotal - totalReservedTokens);
+        } else if (actualTotal < totalReservedTokens) {
+          dailyBudget.refund(totalReservedTokens - actualTotal, false);
+        }
 
         return jsonResponse(200, result, {
           'x-ratelimit-remaining': String(rate.remaining),
         });
       } catch (err) {
+        dailyBudget.refund(totalReservedTokens, true);
         if (err instanceof LlmProviderError) {
           return jsonResponse(err.statusCode, { code: err.code, error: err.message });
         }
         return jsonResponse(controller.signal.aborted ? 504 : 500, {
-          error: err instanceof Error ? err.message : 'Erro interno no agent-proxy.',
+          error: controller.signal.aborted
+            ? 'Tempo limite excedido ou requisição cancelada.'
+            : 'Erro interno no agent-proxy.',
         });
       } finally {
         clearTimeout(timeoutHandle);
@@ -402,43 +438,90 @@ export function createAgentProxyHandler(options: AgentProxyServerOptions): Agent
     // Streaming SSE (`POST /v1/chat/stream`)
     const encoder = new TextEncoder();
     let streamedOutputChars = 0;
+    let streamClosed = false;
+    let budgetSettled = false;
+    const settleStreamBudget = (failedBeforeOutput: boolean) => {
+      if (budgetSettled) return;
+      budgetSettled = true;
+      if (failedBeforeOutput && streamedOutputChars === 0) {
+        dailyBudget.refund(totalReservedTokens, true);
+        return;
+      }
+      const actualOutputTokens = Math.ceil(streamedOutputChars / 4);
+      const actualTotal = estimatedInputTokens + actualOutputTokens;
+      if (actualTotal > totalReservedTokens) {
+        dailyBudget.recordAdditionalTokens(actualTotal - totalReservedTokens);
+      } else if (actualTotal < totalReservedTokens) {
+        dailyBudget.refund(totalReservedTokens - actualTotal, false);
+      }
+    };
+
+    const safeEnqueue = (
+      streamController: ReadableStreamDefaultController<Uint8Array>,
+      data: Uint8Array,
+    ) => {
+      if (streamClosed) return;
+      try {
+        streamController.enqueue(data);
+      } catch {
+        streamClosed = true;
+      }
+    };
+    const safeClose = (streamController: ReadableStreamDefaultController<Uint8Array>) => {
+      if (streamClosed) return;
+      streamClosed = true;
+      try {
+        streamController.close();
+      } catch {
+        // Stream já encerrado/cancelado pelo consumidor
+      }
+    };
+
     const stream = new ReadableStream<Uint8Array>({
       async start(streamController) {
+        let failed = false;
         try {
           for await (const chunk of options.provider.stream(chatRequest, controller.signal)) {
-            if (controller.signal.aborted) {
+            if (controller.signal.aborted || streamClosed) {
               break;
             }
             streamedOutputChars += chunk.text.length;
             const eventName = chunk.done ? 'done' : 'delta';
-            streamController.enqueue(
+            safeEnqueue(
+              streamController,
               encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(chunk)}\n\n`),
             );
           }
-          streamController.close();
+          safeClose(streamController);
         } catch (err) {
-          if (!controller.signal.aborted) {
-            const message = err instanceof Error ? err.message : String(err);
+          failed = true;
+          if (!controller.signal.aborted && !streamClosed) {
+            const safeMessage =
+              err instanceof LlmProviderError ? err.message : 'Erro interno durante o stream.';
             const statusCode = err instanceof LlmProviderError ? err.statusCode : 500;
-            console.error('[sequelei-agent-proxy] erro no stream:', message);
-            streamController.enqueue(
+            console.error(
+              '[sequelei-agent-proxy] erro no stream:',
+              err instanceof Error ? err.message : String(err),
+            );
+            safeEnqueue(
+              streamController,
               encoder.encode(
-                `event: error\ndata: ${JSON.stringify({ error: message, statusCode })}\n\n`,
+                `event: error\ndata: ${JSON.stringify({ error: safeMessage, statusCode })}\n\n`,
               ),
             );
           }
-          streamController.close();
+          safeClose(streamController);
         } finally {
-          if (streamedOutputChars > 0) {
-            dailyBudget.recordAdditionalTokens(Math.ceil(streamedOutputChars / 4));
-          }
+          settleStreamBudget(failed);
           clearTimeout(timeoutHandle);
           request.signal.removeEventListener('abort', onRequestAbort);
           releaseSlot();
         }
       },
       cancel() {
+        streamClosed = true;
         controller.abort(new Error('Stream cancelado pelo cliente.'));
+        settleStreamBudget(false);
         clearTimeout(timeoutHandle);
         request.signal.removeEventListener('abort', onRequestAbort);
         releaseSlot();
@@ -491,70 +574,114 @@ export function createAgentProxyServer(options: AgentProxyServerOptions): {
 
   const listener = (req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
-      const controller = new AbortController();
-      // Em Node 18+, `req` emite 'close' assim que o body do POST termina de ser lido;
-      // somente `res.on('close')` com `!res.writableEnded` indica desconexão prematura do cliente.
-      res.on('close', () => {
-        if (!res.writableEnded) controller.abort();
-      });
+      try {
+        const controller = new AbortController();
+        // Em Node 18+, `req` emite 'close' assim que o body do POST termina de ser lido;
+        // somente `res.on('close')` com `!res.writableEnded` indica desconexão prematura do cliente.
+        res.on('close', () => {
+          if (!res.writableEnded) controller.abort();
+        });
 
-      const method = (req.method ?? 'GET').toUpperCase();
-      let body: string | undefined;
-      if (method !== 'GET' && method !== 'HEAD') {
+        let parsedUrl: URL;
         try {
-          body = await readNodeRequestBody(req, maxBodyBytes);
-        } catch (err) {
-          if (err instanceof PayloadTooLargeError) {
-            res.writeHead(413, {
-              'cache-control': 'no-store',
-              'content-type': 'application/json; charset=utf-8',
-              'x-content-type-options': 'nosniff',
-            });
-            res.end(JSON.stringify({ error: err.message }));
+          parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+        } catch {
+          res.writeHead(400, {
+            'cache-control': 'no-store',
+            'content-type': 'application/json; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(JSON.stringify({ error: 'URL da requisição inválida.' }));
+          return;
+        }
+
+        const method = (req.method ?? 'GET').toUpperCase();
+        let body: string | undefined;
+        if (method !== 'GET' && method !== 'HEAD') {
+          try {
+            body = await readNodeRequestBody(req, maxBodyBytes);
+          } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              res.writeHead(413, {
+                'cache-control': 'no-store',
+                connection: 'close',
+                'content-type': 'application/json; charset=utf-8',
+                'x-content-type-options': 'nosniff',
+              });
+              res.end(JSON.stringify({ error: err.message }));
+              req.destroy();
+              return;
+            }
+            if (!res.writableEnded) {
+              res.writeHead(400, {
+                'cache-control': 'no-store',
+                'content-type': 'application/json; charset=utf-8',
+                'x-content-type-options': 'nosniff',
+              });
+              res.end(JSON.stringify({ error: 'Falha ao ler corpo da requisição.' }));
+            }
             return;
           }
-          throw err;
         }
-      }
 
-      const headers = new Headers();
-      for (const [key, value] of Object.entries(req.headers)) {
-        if (typeof value === 'string') headers.set(key, value);
-        else if (Array.isArray(value)) headers.set(key, value.join(', '));
-      }
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(req.headers)) {
+          if (typeof value === 'string') headers.set(key, value);
+          else if (Array.isArray(value)) headers.set(key, value.join(', '));
+        }
 
-      const webRequest = new Request(`http://localhost${req.url ?? '/'}`, {
-        ...(body !== undefined ? { body } : {}),
-        headers,
-        method,
-        signal: controller.signal,
-      });
+        const webRequest = new Request(parsedUrl.toString(), {
+          ...(body !== undefined ? { body } : {}),
+          headers,
+          method,
+          signal: controller.signal,
+        });
 
-      const webResponse = await handle(webRequest);
-      const outHeaders: Record<string, string> = {};
-      webResponse.headers.forEach((val, key) => {
-        outHeaders[key] = val;
-      });
-      res.writeHead(webResponse.status, outHeaders);
+        const webResponse = await handle(webRequest);
+        const outHeaders: Record<string, string> = {};
+        webResponse.headers.forEach((val, key) => {
+          outHeaders[key] = val;
+        });
+        if (!res.headersSent) {
+          res.writeHead(webResponse.status, outHeaders);
+        }
 
-      if (!webResponse.body) {
-        res.end();
-        return;
-      }
+        if (!webResponse.body) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
 
-      const reader = webResponse.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        const reader = webResponse.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!res.writableEnded) {
+              res.write(value);
+            }
+          }
+        } catch {
+          await reader.cancel().catch(() => undefined);
+        } finally {
+          reader.releaseLock();
           if (!res.writableEnded) {
-            res.write(value);
+            res.end();
           }
         }
-      } finally {
-        reader.releaseLock();
-        if (!res.writableEnded) {
-          res.end();
+      } catch (err) {
+        console.error(
+          '[sequelei-agent-proxy] erro inesperado na requisição HTTP:',
+          err instanceof Error ? err.message : String(err),
+        );
+        if (!res.headersSent) {
+          res.writeHead(500, {
+            'cache-control': 'no-store',
+            'content-type': 'application/json; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(JSON.stringify({ error: 'Erro interno no agent-proxy.' }));
+        } else if (!res.writableEnded) {
+          res.destroy();
         }
       }
     })();
@@ -570,13 +697,15 @@ export function createAgentProxyServer(options: AgentProxyServerOptions): {
 export async function startAgentProxyServer(
   options: AgentProxyServerOptions,
 ): Promise<RunningAgentProxy> {
-  const host = options.host ?? '127.0.0.1';
+  const rawHost = options.host ?? '127.0.0.1';
+  const listenHost =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
   const port = options.port ?? 0;
-  const { server, tlsEnabled } = createAgentProxyServer({ ...options, host, port });
+  const { server, tlsEnabled } = createAgentProxyServer({ ...options, host: rawHost, port });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => {
+    server.listen(port, listenHost, () => {
       server.off('error', reject);
       resolve();
     });
@@ -584,7 +713,8 @@ export async function startAgentProxyServer(
 
   const address = server.address() as AddressInfo;
   const protocol = tlsEnabled ? 'https' : 'http';
-  const url = `${protocol}://${host}:${address.port}`;
+  const formattedHost = listenHost.includes(':') ? `[${listenHost}]` : listenHost;
+  const url = `${protocol}://${formattedHost}:${address.port}`;
 
   return {
     close: () =>

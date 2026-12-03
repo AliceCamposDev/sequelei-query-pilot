@@ -4,13 +4,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_AGENT_PROXY_URL: &str = "http://127.0.0.1:8787";
 /// Camada única de retry (máximo 1 retry em falha transitória de transporte/timeout).
 pub const DEFAULT_AGENT_MAX_RETRIES: u32 = 1;
 pub const DEFAULT_AGENT_TIMEOUT_MS: u64 = 60_000;
+const MAX_HTTP_LINE_BYTES: usize = 1_048_576; // 1 MiB
+const MAX_HTTP_CHUNK_BYTES: usize = 4 * 1_048_576; // 4 MiB
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024; // 64 KiB
+const MAX_HTTP_HEADERS: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum AgentChatError {
@@ -349,24 +353,30 @@ fn resolve_env_or_dotenv(key: &str) -> Option<String> {
         }
     }
 
-    let candidates = [
-        std::path::PathBuf::from(".env"),
-        std::path::PathBuf::from("../../.env"),
-        std::path::PathBuf::from("../../../.env"),
-    ];
+    // Fallback de leitura de `.env` relativo ao CWD apenas em builds de desenvolvimento
+    // para impedir hijacking via diretório atual em binários empacotados de produção.
+    #[cfg(debug_assertions)]
+    {
+        let candidates = [
+            std::path::PathBuf::from(".env"),
+            std::path::PathBuf::from("../../.env"),
+            std::path::PathBuf::from("../../../.env"),
+        ];
 
-    for path in candidates {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            for raw_line in contents.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim() == key {
-                        let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                        if !cleaned.is_empty() {
-                            return Some(cleaned);
+        for path in candidates {
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                for raw_line in contents.lines() {
+                    let line = raw_line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once('=') {
+                        if k.trim() == key {
+                            let cleaned =
+                                v.trim().trim_matches('"').trim_matches('\'').to_string();
+                            if !cleaned.is_empty() {
+                                return Some(cleaned);
+                            }
                         }
                     }
                 }
@@ -375,6 +385,194 @@ fn resolve_env_or_dotenv(key: &str) -> Option<String> {
     }
 
     None
+}
+
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Option<String>, AgentChatError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = tokio::time::timeout(timeout, reader.fill_buf())
+            .await
+            .map_err(|_| AgentChatError::Timeout)?
+            .map_err(|err| AgentChatError::Transport(err.to_string()))?;
+
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(AgentChatError::Transport(
+                    "linha HTTP/SSE excedeu o limite de segurança".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(AgentChatError::Transport(
+                "linha HTTP/SSE excedeu o limite de segurança".to_string(),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn process_sse_byte_buffer(
+    sse_bytes: &mut Vec<u8>,
+    flush_all: bool,
+    on_chunk: &mut (dyn FnMut(RawSseChunk) + Send),
+) -> Result<(), AgentChatError> {
+    while let Some(nl_pos) = sse_bytes.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = sse_bytes.drain(..=nl_pos).collect();
+        let line = String::from_utf8_lossy(&line_bytes);
+        let trimmed = line.trim();
+        if let Some(json_part) = trimmed.strip_prefix("data:") {
+            handle_sse_data(json_part.trim(), on_chunk)?;
+        }
+    }
+    if flush_all && !sse_bytes.is_empty() {
+        let line = String::from_utf8_lossy(sse_bytes);
+        let trimmed = line.trim();
+        if let Some(json_part) = trimmed.strip_prefix("data:") {
+            handle_sse_data(json_part.trim(), on_chunk)?;
+        }
+        sse_bytes.clear();
+    }
+    Ok(())
+}
+
+/// Executa troca HTTP/1.1 + parsing SSE/chunked sobre qualquer stream `AsyncRead + AsyncWrite`.
+/// Usado pelo `HttpAgentProxyTransport` sobre `TcpStream` e testável de forma determinística via `tokio::io::duplex`.
+pub async fn stream_http_sse_over_io<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request_raw: &str,
+    timeout: Duration,
+    on_chunk: &mut (dyn FnMut(RawSseChunk) + Send),
+) -> Result<(), AgentChatError> {
+    tokio::time::timeout(timeout, stream.write_all(request_raw.as_bytes()))
+        .await
+        .map_err(|_| AgentChatError::Timeout)?
+        .map_err(|err| AgentChatError::Transport(err.to_string()))?;
+
+    let mut reader = BufReader::new(stream);
+    let status_line = read_line_capped(&mut reader, timeout, MAX_HTTP_LINE_BYTES)
+        .await?
+        .ok_or_else(|| {
+            AgentChatError::Transport(
+                "conexão encerrada pelo agent-proxy antes da resposta HTTP".to_string(),
+            )
+        })?;
+
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            AgentChatError::Transport(format!(
+                "linha de status HTTP inválida recebida do agent-proxy: {}",
+                status_line.trim()
+            ))
+        })?;
+
+    let mut is_chunked = false;
+    let mut header_count = 0usize;
+    loop {
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(AgentChatError::Transport(
+                "número excessivo de cabeçalhos HTTP na resposta do agent-proxy".to_string(),
+            ));
+        }
+        let Some(header_line) = read_line_capped(&mut reader, timeout, MAX_HTTP_LINE_BYTES).await?
+        else {
+            break;
+        };
+        if header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        let lower = header_line.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true;
+        }
+    }
+
+    if status_code >= 400 {
+        let mut body_bytes = Vec::new();
+        let mut limited = reader.take(MAX_ERROR_BODY_BYTES as u64);
+        let _ = tokio::time::timeout(timeout, limited.read_to_end(&mut body_bytes)).await;
+        let body_buf = String::from_utf8_lossy(&body_bytes);
+        return Err(AgentChatError::HttpStatus {
+            status: status_code,
+            body: body_buf.trim().to_string(),
+        });
+    }
+
+    let mut sse_bytes: Vec<u8> = Vec::new();
+    loop {
+        if is_chunked {
+            let Some(size_line) =
+                read_line_capped(&mut reader, timeout, MAX_HTTP_LINE_BYTES).await?
+            else {
+                break;
+            };
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty() {
+                continue;
+            }
+            let chunk_len = usize::from_str_radix(size_hex, 16)
+                .map_err(|err| AgentChatError::Transport(format!("chunk inválido: {err}")))?;
+            if chunk_len == 0 {
+                break;
+            }
+            if chunk_len > MAX_HTTP_CHUNK_BYTES {
+                return Err(AgentChatError::Transport(
+                    "tamanho de chunk HTTP excedeu o limite máximo permitido".to_string(),
+                ));
+            }
+            let mut chunk_buf = vec![0u8; chunk_len];
+            tokio::time::timeout(timeout, reader.read_exact(&mut chunk_buf))
+                .await
+                .map_err(|_| AgentChatError::Timeout)?
+                .map_err(|err| AgentChatError::Transport(err.to_string()))?;
+
+            let _ = read_line_capped(&mut reader, timeout, 16).await?;
+
+            if sse_bytes.len().saturating_add(chunk_buf.len()) > MAX_HTTP_CHUNK_BYTES {
+                return Err(AgentChatError::Transport(
+                    "buffer SSE excedeu o limite máximo permitido".to_string(),
+                ));
+            }
+            sse_bytes.extend_from_slice(&chunk_buf);
+            process_sse_byte_buffer(&mut sse_bytes, false, on_chunk)?;
+        } else {
+            let Some(line) = read_line_capped(&mut reader, timeout, MAX_HTTP_LINE_BYTES).await?
+            else {
+                break;
+            };
+            let trimmed = line.trim();
+            if let Some(json_part) = trimmed.strip_prefix("data:") {
+                handle_sse_data(json_part.trim(), on_chunk)?;
+            }
+        }
+    }
+
+    if is_chunked {
+        process_sse_byte_buffer(&mut sse_bytes, true, on_chunk)?;
+    }
+
+    Ok(())
 }
 
 #[async_trait]
@@ -411,117 +609,28 @@ impl AgentTransport for HttpAgentProxyTransport {
 
         let connect_host = host.trim_start_matches('[').trim_end_matches(']');
         let connect_fut = TcpStream::connect((connect_host, port));
-        let mut stream = tokio::time::timeout(self.timeout, connect_fut)
+        let stream = tokio::time::timeout(self.timeout, connect_fut)
             .await
             .map_err(|_| AgentChatError::Timeout)?
             .map_err(|err| AgentChatError::Transport(err.to_string()))?;
+
+        // Valida o IP resolvido após conexão TCP para bloquear DNS rebinding via `localhost`.
+        let peer_addr = stream
+            .peer_addr()
+            .map_err(|err| AgentChatError::Transport(err.to_string()))?;
+        if !peer_addr.ip().is_loopback() {
+            return Err(AgentChatError::InvalidProxyUrl(format!(
+                "conexão HTTP recusada: endereço resolvido '{}' não é loopback",
+                peer_addr.ip()
+            )));
+        }
 
         let request_raw = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\nAuthorization: Bearer {api_token}\r\n\r\n{body_json}",
             body_json.len()
         );
 
-        stream
-            .write_all(request_raw.as_bytes())
-            .await
-            .map_err(|err| AgentChatError::Transport(err.to_string()))?;
-
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .await
-            .map_err(|err| AgentChatError::Transport(err.to_string()))?;
-
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .unwrap_or(502);
-
-        let mut is_chunked = false;
-        loop {
-            let mut header_line = String::new();
-            let bytes = reader
-                .read_line(&mut header_line)
-                .await
-                .map_err(|err| AgentChatError::Transport(err.to_string()))?;
-            if bytes == 0 || header_line == "\r\n" || header_line == "\n" {
-                break;
-            }
-            if header_line.to_ascii_lowercase().starts_with("transfer-encoding:")
-                && header_line.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-
-        if status_code >= 400 {
-            let mut body_buf = String::new();
-            let _ = tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut body_buf).await;
-            return Err(AgentChatError::HttpStatus {
-                status: status_code,
-                body: body_buf.trim().to_string(),
-            });
-        }
-
-        let mut sse_buffer = String::new();
-        loop {
-            if is_chunked {
-                let mut size_line = String::new();
-                let read_res = tokio::time::timeout(self.timeout, reader.read_line(&mut size_line))
-                    .await
-                    .map_err(|_| AgentChatError::Timeout)?;
-                let bytes = read_res.map_err(|err| AgentChatError::Transport(err.to_string()))?;
-                if bytes == 0 {
-                    break;
-                }
-                let size_hex = size_line.split(';').next().unwrap_or("").trim();
-                if size_hex.is_empty() {
-                    continue;
-                }
-                let chunk_len = usize::from_str_radix(size_hex, 16)
-                    .map_err(|err| AgentChatError::Transport(format!("chunk inválido: {err}")))?;
-                if chunk_len == 0 {
-                    break;
-                }
-                let mut chunk_buf = vec![0u8; chunk_len];
-                tokio::time::timeout(
-                    self.timeout,
-                    tokio::io::AsyncReadExt::read_exact(&mut reader, &mut chunk_buf),
-                )
-                .await
-                .map_err(|_| AgentChatError::Timeout)?
-                .map_err(|err| AgentChatError::Transport(err.to_string()))?;
-
-                let mut crlf = String::new();
-                let _ = reader.read_line(&mut crlf).await;
-
-                sse_buffer.push_str(&String::from_utf8_lossy(&chunk_buf));
-                while let Some(nl_pos) = sse_buffer.find('\n') {
-                    let line = sse_buffer[..nl_pos].trim().to_string();
-                    sse_buffer.drain(..=nl_pos);
-                    if let Some(json_part) = line.strip_prefix("data:") {
-                        handle_sse_data(json_part.trim(), on_chunk)?;
-                    }
-                }
-            } else {
-                let mut line = String::new();
-                let read_res = tokio::time::timeout(self.timeout, reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| AgentChatError::Timeout)?;
-                let bytes = read_res.map_err(|err| AgentChatError::Transport(err.to_string()))?;
-                if bytes == 0 {
-                    break;
-                }
-                let trimmed = line.trim();
-                if let Some(json_part) = trimmed.strip_prefix("data:") {
-                    handle_sse_data(json_part.trim(), on_chunk)?;
-                }
-            }
-        }
-
-        Ok(())
+        stream_http_sse_over_io(stream, &request_raw, self.timeout, on_chunk).await
     }
 }
 

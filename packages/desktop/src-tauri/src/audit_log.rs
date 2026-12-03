@@ -93,70 +93,112 @@ pub fn init_audit_log_schema(db: &Connection) -> Result<(), AuditLogError> {
     Ok(())
 }
 
-/// Redige literais sensíveis de senha/segredo em comandos SQL antes de persistir em logs de auditoria.
+fn is_sensitive_identifier(ident_lower: &str) -> bool {
+    const SENSITIVE_MARKERS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "access_key",
+        "credential",
+    ];
+    SENSITIVE_MARKERS
+        .iter()
+        .any(|marker| ident_lower.contains(marker))
+}
+
+fn skip_ws_and_sql_comments(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'-' && bytes[pos + 1] == b'-' {
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            let mut depth = 1usize;
+            pos += 2;
+            while pos < bytes.len() && depth > 0 {
+                if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                    depth += 1;
+                    pos += 2;
+                } else if pos + 1 < bytes.len() && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+/// Redige literais sensíveis de senha/segredo/token em comandos SQL ou mensagens de erro
+/// antes de persistir em logs de auditoria.
 pub fn redact_sql_secrets(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
     let bytes = sql.as_bytes();
     let mut result = String::with_capacity(sql.len());
     let mut cursor = 0usize;
 
     while cursor < bytes.len() {
-        let rest_lower = &lower[cursor..];
-        let matched_kw = if rest_lower.starts_with("password") {
-            Some("password")
-        } else if rest_lower.starts_with("secret") {
-            Some("secret")
-        } else {
-            None
-        };
-
-        if let Some(kw) = matched_kw {
-            let prev_is_ident = cursor > 0
-                && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_');
-            let kw_end = cursor + kw.len();
-            let next_is_ident = kw_end < bytes.len()
-                && (bytes[kw_end].is_ascii_alphanumeric() || bytes[kw_end] == b'_');
-
-            if !prev_is_ident && !next_is_ident {
-                let mut probe = kw_end;
-                while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
-                    probe += 1;
-                }
+        // Preserva literais string intactos ao avançar normalmente (evita falsos positivos dentro de texto comum)
+        let b = bytes[cursor];
+        let is_ident_start = b.is_ascii_alphabetic() || matches!(b, b'_' | b'@');
+        if is_ident_start {
+            let start = cursor;
+            let mut end = cursor + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let ident_lower = sql[start..end].to_ascii_lowercase();
+            if is_sensitive_identifier(&ident_lower) {
+                let probe = skip_ws_and_sql_comments(bytes, end);
                 if probe < bytes.len() && bytes[probe] == b'=' {
-                    probe += 1;
-                    while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
-                        probe += 1;
-                    }
+                    let prefix_start = skip_ws_and_sql_comments(bytes, probe + 1);
+                    let mut quote_pos = prefix_start;
                     // Opcional prefixo Unicode `N'...'`
-                    let prefix_start = probe;
-                    if probe < bytes.len()
-                        && (bytes[probe] == b'N' || bytes[probe] == b'n')
-                        && probe + 1 < bytes.len()
-                        && bytes[probe + 1] == b'\''
+                    if quote_pos < bytes.len()
+                        && (bytes[quote_pos] == b'N' || bytes[quote_pos] == b'n')
+                        && quote_pos + 1 < bytes.len()
+                        && bytes[quote_pos + 1] == b'\''
                     {
-                        probe += 1;
+                        quote_pos += 1;
                     }
-                    if probe < bytes.len() && bytes[probe] == b'\'' {
+                    if quote_pos < bytes.len() && bytes[quote_pos] == b'\'' {
                         // Avança até fechar a string SQL (tratando `''`)
-                        let mut end = probe + 1;
-                        while end < bytes.len() {
-                            if bytes[end] == b'\'' {
-                                if end + 1 < bytes.len() && bytes[end + 1] == b'\'' {
-                                    end += 2;
+                        let mut str_end = quote_pos + 1;
+                        while str_end < bytes.len() {
+                            if bytes[str_end] == b'\'' {
+                                if str_end + 1 < bytes.len() && bytes[str_end + 1] == b'\'' {
+                                    str_end += 2;
                                     continue;
                                 }
-                                end += 1;
+                                str_end += 1;
                                 break;
                             }
-                            end += 1;
+                            str_end += 1;
                         }
-                        result.push_str(&sql[cursor..prefix_start]);
+                        result.push_str(&sql[start..prefix_start]);
                         result.push_str("'[REDACTED]'");
-                        cursor = end;
+                        cursor = str_end;
                         continue;
                     }
                 }
             }
+            result.push_str(&sql[start..end]);
+            cursor = end;
+            continue;
         }
 
         let ch = sql[cursor..].chars().next().unwrap();
@@ -176,6 +218,7 @@ pub fn log_execution(
     let created_at = format_utc_iso8601(SystemTime::now());
     let status = entry.status.as_str().to_string();
     let redacted_query = redact_sql_secrets(&entry.query_text);
+    let redacted_error = entry.error_message.as_deref().map(redact_sql_secrets);
     let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
     let rows_i64 = entry
         .rows_affected
@@ -199,7 +242,7 @@ pub fn log_execution(
             status,
             duration_i64,
             rows_i64,
-            entry.error_message,
+            redacted_error,
             created_at
         ],
     )?;
@@ -214,7 +257,7 @@ pub fn log_execution(
         status,
         duration_ms: entry.duration_ms,
         rows_affected: entry.rows_affected,
-        error_message: entry.error_message.clone(),
+        error_message: redacted_error,
         created_at,
     })
 }

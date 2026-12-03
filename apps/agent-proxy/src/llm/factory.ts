@@ -15,19 +15,25 @@ export type ProviderEnv = Record<string, string | undefined>;
  * para otimização de planos de execução complexos).
  * Também suporta `openai-compatible`, `openai`, `local` e `ollama`.
  */
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function createLlmProviderFromEnv(
   env: ProviderEnv = process.env,
   fetchImpl: typeof fetch = fetch,
 ): LlmProvider {
-  const providerKind = (env.LLM_PROVIDER ?? 'gemini').trim().toLowerCase();
+  const providerKind = (nonEmpty(env.LLM_PROVIDER) ?? 'gemini').toLowerCase();
 
   if (providerKind === 'gemini') {
     const apiKey = env.GEMINI_API_KEY ?? '';
+    const baseUrl = nonEmpty(env.GEMINI_BASE_URL);
     return new GeminiLlmProvider({
       apiKey,
-      ...(env.GEMINI_BASE_URL ? { baseUrl: env.GEMINI_BASE_URL } : {}),
-      complexModel: env.GEMINI_PRO_MODEL ?? DEFAULT_GEMINI_PRO_MODEL,
-      defaultModel: env.GEMINI_MODEL ?? DEFAULT_GEMINI_FLASH_MODEL,
+      ...(baseUrl ? { baseUrl } : {}),
+      complexModel: nonEmpty(env.GEMINI_PRO_MODEL) ?? DEFAULT_GEMINI_PRO_MODEL,
+      defaultModel: nonEmpty(env.GEMINI_MODEL) ?? DEFAULT_GEMINI_FLASH_MODEL,
       fetchImpl,
     });
   }
@@ -43,14 +49,16 @@ export function createLlmProviderFromEnv(
         ? 'http://127.0.0.1:11434/v1'
         : 'https://api.openai.com/v1';
 
+    const apiKey = nonEmpty(env.LLM_API_KEY) ?? nonEmpty(env.OPENAI_API_KEY);
+    const complexModel = nonEmpty(env.LLM_PRO_MODEL);
+
     return new OpenAiCompatibleProvider({
-      ...(env.LLM_API_KEY || env.OPENAI_API_KEY
-        ? { apiKey: env.LLM_API_KEY ?? env.OPENAI_API_KEY ?? '' }
-        : {}),
-      baseUrl: env.LLM_BASE_URL ?? defaultBaseUrl,
-      ...(env.LLM_PRO_MODEL ? { complexModel: env.LLM_PRO_MODEL } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      baseUrl: nonEmpty(env.LLM_BASE_URL) ?? defaultBaseUrl,
+      ...(complexModel ? { complexModel } : {}),
       defaultModel:
-        env.LLM_MODEL ?? (providerKind === 'openai' ? 'gpt-4o-mini' : 'qwen2.5-coder:14b'),
+        nonEmpty(env.LLM_MODEL) ??
+        (providerKind === 'openai' ? 'gpt-4o-mini' : 'qwen2.5-coder:14b'),
       fetchImpl,
       name: providerKind,
     });

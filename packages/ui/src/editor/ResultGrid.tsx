@@ -39,13 +39,12 @@ export function formatSqlCell(cell: SqlValueDto | undefined): {
 
 interface ResultGridRowProps {
   activeColIndex: number | null;
-  columnCount: number;
+  columnIndices: readonly number[];
   gridTemplateColumns: string;
   isRowSelected: boolean;
   numericColumns: boolean[];
   onSelectCell: (rowIndex: number, colIndex: number) => void;
   onSelectRow: (rowIndex: number) => void;
-  registerCellRef: (rowIndex: number, colIndex: number, element: HTMLDivElement | null) => void;
   row: SqlValueDto[];
   rowIndex: number;
   selectedColumnIndex: number | null;
@@ -55,13 +54,12 @@ interface ResultGridRowProps {
 
 const ResultGridRow = memo(function ResultGridRow({
   activeColIndex,
-  columnCount,
+  columnIndices,
   gridTemplateColumns,
   isRowSelected,
   numericColumns,
   onSelectCell,
   onSelectRow,
-  registerCellRef,
   row,
   rowIndex,
   selectedColumnIndex,
@@ -85,40 +83,40 @@ const ResultGridRow = memo(function ResultGridRow({
         role="rowheader"
         aria-label={`Selecionar linha ${rowIndex + 1}`}
         aria-selected={isRowSelected}
-        className={[
-          'result-grid-cell',
-          'result-grid-index',
-          isRowSelected ? 'result-cell-selected' : '',
-        ]
-          .filter(Boolean)
-          .join(' ')}
+        className={
+          isRowSelected
+            ? 'result-grid-cell result-grid-index result-cell-selected'
+            : 'result-grid-cell result-grid-index'
+        }
         onClick={() => onSelectRow(rowIndex)}
       >
         {rowIndex + 1}
       </button>
 
-      {Array.from({ length: columnCount }, (_, colIndex) => {
+      {columnIndices.map((colIndex) => {
         const formatted = formatSqlCell(row[colIndex]);
         const isActiveCell = activeColIndex === colIndex;
         const selected = isRowSelected || isActiveCell || selectedColumnIndex === colIndex;
         const numeric = formatted.isNumeric || Boolean(numericColumns[colIndex]);
+        let className = 'result-grid-cell';
+        if (formatted.isNull) {
+          className += ' result-cell-null';
+        } else if (numeric) {
+          className += ' result-cell-numeric';
+        }
+        if (selected) {
+          className += ' result-cell-selected';
+        }
 
         return (
           <div
             key={colIndex}
-            ref={(element) => registerCellRef(rowIndex, colIndex, element)}
             role="gridcell"
             aria-colindex={colIndex + 2}
             aria-selected={selected}
+            data-cell={`${rowIndex}:${colIndex}`}
             tabIndex={isActiveCell ? 0 : -1}
-            className={[
-              'result-grid-cell',
-              formatted.isNull ? 'result-cell-null' : '',
-              numeric && !formatted.isNull ? 'result-cell-numeric' : '',
-              selected ? 'result-cell-selected' : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
+            className={className}
             onClick={() => onSelectCell(rowIndex, colIndex)}
           >
             {formatted.text}
@@ -137,9 +135,13 @@ export function ResultGrid({
   viewportHeight = 320,
 }: ResultGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const cellRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [selection, setSelection] = useState<GridSelection>(
     rows.length > 0 && columns.length > 0 ? { colIndex: 0, kind: 'cell', rowIndex: 0 } : null,
+  );
+
+  const columnIndices = useMemo(
+    () => Array.from({ length: columns.length }, (_, idx) => idx),
+    [columns.length],
   );
 
   const numericColumns = useMemo(() => {
@@ -229,18 +231,6 @@ export function ResultGrid({
     setSelection({ kind: 'row', rowIndex });
   }, []);
 
-  const registerCellRef = useCallback(
-    (rowIndex: number, colIndex: number, element: HTMLDivElement | null) => {
-      const key = `${rowIndex}:${colIndex}`;
-      if (element) {
-        cellRefs.current[key] = element;
-      } else {
-        delete cellRefs.current[key];
-      }
-    },
-    [],
-  );
-
   const moveFocusToCell = useCallback(
     (nextRow: number, nextCol: number) => {
       const clampedRow = Math.max(0, Math.min(rows.length - 1, nextRow));
@@ -248,8 +238,10 @@ export function ResultGrid({
       setSelection({ colIndex: clampedCol, kind: 'cell', rowIndex: clampedRow });
       rowVirtualizer.scrollToIndex(clampedRow);
 
-      const key = `${clampedRow}:${clampedCol}`;
-      cellRefs.current[key]?.focus();
+      const cellEl = scrollContainerRef.current?.querySelector<HTMLDivElement>(
+        `[data-cell="${clampedRow}:${clampedCol}"]`,
+      );
+      cellEl?.focus();
     },
     [columns.length, rowVirtualizer, rows.length],
   );
@@ -346,13 +338,12 @@ export function ResultGrid({
             <ResultGridRow
               key={virtualRow.key}
               activeColIndex={activeColIndex}
-              columnCount={columns.length}
+              columnIndices={columnIndices}
               gridTemplateColumns={gridTemplateColumns}
               isRowSelected={isRowSelected}
               numericColumns={numericColumns}
               onSelectCell={handleSelectCell}
               onSelectRow={handleSelectRow}
-              registerCellRef={registerCellRef}
               row={row}
               rowIndex={rowIndex}
               selectedColumnIndex={selectedColumnIndex}

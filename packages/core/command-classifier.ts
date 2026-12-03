@@ -71,7 +71,6 @@ const SELECT_CONTINUATION_PREV = new Set([
   'into',
   'union',
   'values',
-  ')',
 ]);
 
 const COMMAND_KIND_RANK: Record<CommandKind, number> = {
@@ -91,8 +90,20 @@ export function stripLeadingComments(sql: string): string {
       continue;
     }
 
-    const commentEnd = remaining.indexOf('*/', 2);
-    remaining = commentEnd === -1 ? '' : remaining.slice(commentEnd + 2).trimStart();
+    let depth = 1;
+    let cursor = 2;
+    while (cursor < remaining.length && depth > 0) {
+      if (remaining[cursor] === '/' && remaining[cursor + 1] === '*') {
+        depth += 1;
+        cursor += 2;
+      } else if (remaining[cursor] === '*' && remaining[cursor + 1] === '/') {
+        depth -= 1;
+        cursor += 2;
+      } else {
+        cursor += 1;
+      }
+    }
+    remaining = depth > 0 ? '' : remaining.slice(cursor).trimStart();
   }
 
   return remaining;
@@ -110,7 +121,7 @@ export function parseSqlStatements(sql: string): ParsedSqlStatement[] {
     throw new InvalidSqlError('SQL vazio ou composto apenas por comentários', 'EMPTY_SQL');
   }
 
-  if (!/^[A-Za-z;]/.test(cleanedSql)) {
+  if (!/^[A-Za-z;(]/.test(cleanedSql)) {
     throw new InvalidSqlError('Não foi possível identificar o comando SQL', 'INVALID_SQL');
   }
 
@@ -125,7 +136,7 @@ export function parseSqlStatements(sql: string): ParsedSqlStatement[] {
   let sawReadOnlySetup = false;
 
   for (const segment of rawSegments) {
-    const expanded = expandSegmentIntoStatements(segment);
+    const expanded = expandSegmentIntoStatements(segment, rawSegments.length > 1);
     sawReadOnlySetup = sawReadOnlySetup || expanded.sawReadOnlySetup;
     for (const stmtTokens of expanded.statements) {
       statements.push(classifySingleStatement(stmtTokens));
@@ -215,7 +226,9 @@ function isStandaloneGo(sql: string, token: Token): boolean {
 
   return (
     /^[ \t\r]*$/.test(sql.slice(lineStart, token.start)) &&
-    /^[ \t\r]*(?:\d+[ \t\r]*)?(?:--.*)?$/.test(sql.slice(token.end, lineEnd))
+    /^[ \t\r]*(?:\d+[ \t\r]*)?(?:--.*|\/\*[\s\S]*\*\/[ \t\r]*)?$/.test(
+      sql.slice(token.end, lineEnd),
+    )
   );
 }
 
@@ -233,7 +246,10 @@ function findMatchingParen(tokens: readonly Token[], openIndex: number): number 
   return -1;
 }
 
-function expandSegmentIntoStatements(segment: readonly Token[]): {
+function expandSegmentIntoStatements(
+  segment: readonly Token[],
+  hasSiblingSegments: boolean,
+): {
   sawReadOnlySetup: boolean;
   statements: Token[][];
 } {
@@ -252,10 +268,11 @@ function expandSegmentIntoStatements(segment: readonly Token[]): {
 
     if (lower === 'begin' || lower === 'commit' || lower === 'rollback') {
       const nextLower = segment[index + 1]?.text.toLowerCase();
-      if (nextLower === 'tran' || nextLower === 'transaction') {
+      if (nextLower === 'tran' || nextLower === 'transaction' || nextLower === 'work') {
         sawReadOnlySetup = true;
         index += 2;
         if (
+          nextLower !== 'work' &&
           segment[index]?.kind === 'identifier' &&
           !STATEMENT_STARTERS.has(segment[index]!.text.toLowerCase())
         ) {
@@ -290,13 +307,44 @@ function expandSegmentIntoStatements(segment: readonly Token[]): {
 
     if (lower === 'declare' || lower === 'set') {
       const nextStmt = advanceUntilNextStatement(segment, index + 1);
-      if (lower === 'declare' || nextStmt < segment.length) {
+      const setTarget = segment[index + 1]?.text.toLowerCase() ?? '';
+      const isShowplanDirective = setTarget.startsWith('showplan');
+      const isAllowedMultiSegmentSet =
+        lower === 'set' &&
+        hasSiblingSegments &&
+        !isShowplanDirective &&
+        (setTarget.startsWith('@') ||
+          segment[index + 1]?.kind === 'identifier' ||
+          segment[index + 1]?.kind === 'keyword');
+      if (lower === 'declare' || nextStmt < segment.length || isAllowedMultiSegmentSet) {
         sawReadOnlySetup = true;
         index = nextStmt;
         continue;
       }
       statements.push(segment.slice(index));
       break;
+    }
+
+    if (segment[index]?.text === '(') {
+      const closeIdx = findMatchingParen(segment, index);
+      if (closeIdx !== -1) {
+        const innerFirst = segment[index + 1]?.text.toLowerCase();
+        if (innerFirst === 'select' || innerFirst === 'with') {
+          const endIndex = scanStatementEnd(segment, index + 1);
+          statements.push(segment.slice(index + 1, closeIdx));
+          index = Math.max(closeIdx + 1, endIndex > closeIdx ? closeIdx + 1 : endIndex);
+          while (
+            segment[index] &&
+            (segment[index]!.text.toLowerCase() === 'union' ||
+              segment[index]!.text.toLowerCase() === 'all' ||
+              segment[index]!.text.toLowerCase() === 'intersect' ||
+              segment[index]!.text.toLowerCase() === 'except')
+          ) {
+            index += 1;
+          }
+          continue;
+        }
+      }
     }
 
     const endIndex = scanStatementEnd(segment, index);
@@ -359,7 +407,12 @@ function skipCteHeader(tokens: readonly Token[], startIndex: number): number {
 
   while (cursor < tokens.length) {
     const nameToken = tokens[cursor];
-    if (!nameToken || nameToken.kind === 'operator' || nameToken.kind === 'string') {
+    if (
+      !nameToken ||
+      nameToken.kind === 'operator' ||
+      nameToken.kind === 'string' ||
+      nameToken.kind === 'number'
+    ) {
       throw new InvalidSqlError('Definição de CTE SQL malformada', 'MALFORMED_SQL');
     }
     cursor += 1;
@@ -396,7 +449,7 @@ function skipCteHeader(tokens: readonly Token[], startIndex: number): number {
 
 function isNewCteStart(segment: readonly Token[], index: number): boolean {
   const next = segment[index + 1];
-  if (!next || next.kind !== 'identifier') return false;
+  if (!next || (next.kind !== 'identifier' && next.kind !== 'function')) return false;
 
   let probe = index + 2;
   if (segment[probe]?.text === '(') {
@@ -445,6 +498,9 @@ function scanStatementEnd(segment: readonly Token[], startIndex: number): number
     if (caseDepth > 0) continue;
 
     if (ALWAYS_NEW_STATEMENT_KEYWORDS.has(lower)) {
+      if (lower === 'alter' && prev === 'or') {
+        continue;
+      }
       return probe;
     }
 

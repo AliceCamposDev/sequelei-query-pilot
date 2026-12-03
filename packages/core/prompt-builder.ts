@@ -1,3 +1,9 @@
+import {
+  detectAgentCapability,
+  detectSqlAntiPatterns,
+  type AgentCapability,
+} from './sql-capabilities';
+
 export interface SchemaColumn {
   isPrimaryKey?: boolean;
   name: string;
@@ -31,6 +37,15 @@ export interface ChatHistoryEntry {
 
 export type PromptMode = 'plan_optimization' | 'sql_generation';
 
+export interface PromptContextSummary {
+  database?: string;
+  hasActiveSql: boolean;
+  historyCount: number;
+  includedTables: number;
+  selectedTable?: string;
+  totalTables: number;
+}
+
 export interface BuildPromptInput {
   activeSql?: string;
   history?: readonly ChatHistoryEntry[];
@@ -38,10 +53,13 @@ export interface BuildPromptInput {
   maxUserMessageChars?: number;
   mode?: PromptMode;
   schema: SchemaContext;
+  selectedTable?: string;
   userMessage: string;
 }
 
 export interface BuiltPrompt {
+  capability: AgentCapability;
+  contextSummary: PromptContextSummary;
   estimatedTokens: number;
   messages: ChatHistoryEntry[];
   recommendedTask: PromptMode;
@@ -60,55 +78,100 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-function buildSystemInstruction(mode: PromptMode): string {
+function buildSystemInstruction(mode: PromptMode, capability: AgentCapability): string {
   const baseRules = [
-    'Você é o assistente de IA  do Sequelei, um copilot para Microsoft SQL Server.',
+    'Você é o assistente de IA do Sequelei, um copilot para Microsoft SQL Server.',
     'Regras obrigatórias:',
     '1. Escreva todas as keywords, funções nativas e tipos T-SQL em minúsculas (ex.: select, from, where, join, getdate(), int).',
     '2. Inclua automaticamente o hint with (nolock) em todas as tabelas consultadas em leituras (select / from / join).',
     '3. Valide rigorosamente contra o schema fornecido: utilize apenas tabelas e colunas existentes no schema; nunca invente objetos.',
     '4. Retorne consultas T-SQL em blocos de código ```sql.',
+    '5. Nunca sugira comandos destrutivos (delete/update sem where, drop, truncate) sem alertar explicitamente sobre o risco.',
   ];
 
-  if (mode === 'plan_optimization') {
+  if (mode === 'plan_optimization' || capability === 'optimize_plan') {
     baseRules.push(
-      '5. Analise gargalos de plano de execução (Table Scan, Clustered Index Scan, custos > 30%) e sugira índices e reescritas eficientes.',
+      '6. Analise gargalos de plano de execução (Table Scan, Clustered Index Scan, custos > 30%) e sugira índices e reescritas eficientes.',
+    );
+  } else if (capability === 'explain') {
+    baseRules.push(
+      '6. Explique a consulta passo a passo em lista numerada (tabelas de origem, joins, filtros, agregações e ordenação).',
+    );
+  } else if (capability === 'fix') {
+    baseRules.push(
+      '6. Identifique os erros de sintaxe ou schema na consulta ativa, explique brevemente a causa e entregue a versão corrigida em ```sql.',
+    );
+  } else if (capability === 'rewrite_cte') {
+    baseRules.push(
+      '6. Reescreva a consulta utilizando CTE (`with nome_cte as (...)`) mantendo equivalência semântica e legibilidade.',
+    );
+  } else if (capability === 'detect_antipatterns') {
+    baseRules.push(
+      "6. Aponte anti-patterns T-SQL (como `select *`, funções aplicadas a colunas no `where`, `like '%...'`, ausência de `with (nolock)`) e proponha a versão otimizada em ```sql.",
     );
   }
 
   return baseRules.join('\n');
 }
 
-function formatTableLine(table: SchemaTable): string {
+function formatTableLine(table: SchemaTable, isSelected: boolean): string {
   const cols = table.columns
     .map((col) => `${col.name} ${col.type}${col.isPrimaryKey ? ' pk' : ''}`)
     .join(', ');
-  return `- ${table.schema}.${table.name} (${cols})`;
+  const marker = isSelected ? ' [SELECIONADA]' : '';
+  return `- ${table.schema}.${table.name}${marker} (${cols})`;
 }
+
+function normalizeTableKey(raw: string): string {
+  return raw.replace(/\[|\]/g, '').trim().toLowerCase();
+}
+
+function isMatchingSelectedTable(table: SchemaTable, selectedNorm?: string): boolean {
+  if (!selectedNorm) return false;
+  const full = normalizeTableKey(`${table.schema}.${table.name}`);
+  const short = normalizeTableKey(table.name);
+  return full === selectedNorm || short === selectedNorm;
+}
+
+const SCHEMA_TRUNCATED_NOTICE = '\n[schema truncado por limite de tokens]';
+const USER_TRUNCATED_NOTICE = '\n[mensagem do usuário truncada por limite de caracteres]';
 
 function buildSchemaSection(
   schema: SchemaContext,
   maxChars: number,
-): { text: string; truncated: boolean } {
+  selectedTable?: string,
+): { includedTables: number; text: string; truncated: boolean } {
   const header = schema.database ? `Schema do banco ${schema.database}:` : 'Schema disponível:';
   const lines: string[] = [header];
   let currentLength = header.length;
   let truncated = false;
+  let includedTables = 0;
+  const effectiveMaxChars = Math.max(header.length + 1, maxChars - SCHEMA_TRUNCATED_NOTICE.length);
 
-  for (const table of schema.tables) {
-    const line = formatTableLine(table);
-    if (currentLength + line.length + 1 > maxChars) {
+  const selectedNorm = selectedTable?.trim() ? normalizeTableKey(selectedTable) : undefined;
+  const orderedTables = selectedNorm
+    ? [
+        ...schema.tables.filter((table) => isMatchingSelectedTable(table, selectedNorm)),
+        ...schema.tables.filter((table) => !isMatchingSelectedTable(table, selectedNorm)),
+      ]
+    : schema.tables;
+
+  for (const table of orderedTables) {
+    const isSelected = isMatchingSelectedTable(table, selectedNorm);
+    const line = formatTableLine(table, isSelected);
+    if (currentLength + line.length + 1 > effectiveMaxChars) {
       truncated = true;
       break;
     }
     lines.push(line);
     currentLength += line.length + 1;
+    includedTables += 1;
   }
 
   if (!truncated && schema.foreignKeys && schema.foreignKeys.length > 0) {
     for (const fk of schema.foreignKeys) {
       const fkLine = `- FK: ${fk.fromTable}.${fk.fromColumn} -> ${fk.toTable}.${fk.toColumn}`;
-      if (currentLength + fkLine.length + 1 > maxChars) {
+      if (currentLength + fkLine.length + 1 > effectiveMaxChars) {
         truncated = true;
         break;
       }
@@ -121,17 +184,20 @@ function buildSchemaSection(
     lines.push('[schema truncado por limite de tokens]');
   }
 
-  return { text: lines.join('\n'), truncated };
+  return { includedTables, text: lines.join('\n'), truncated };
 }
 
 /**
- * Constrói o prompt completo para o agente SQL respeitando orçamento de tokens (`maxTokens`).
+ * Constrói o prompt completo para o agente SQL respeitando orçamento de tokens (`maxTokens`),
+ * priorizando a tabela selecionada no explorador e adaptando instruções por capacidade.
  */
 export function buildPrompt(input: BuildPromptInput): BuiltPrompt {
-  const mode: PromptMode = input.mode ?? 'sql_generation';
+  const capability = detectAgentCapability(input.userMessage, input.mode);
+  const mode: PromptMode =
+    input.mode ?? (capability === 'optimize_plan' ? 'plan_optimization' : 'sql_generation');
   const maxTokens = Math.max(256, input.maxTokens ?? DEFAULT_PROMPT_MAX_TOKENS);
   const maxChars = maxTokens * 4;
-  const systemInstruction = buildSystemInstruction(mode);
+  const systemInstruction = buildSystemInstruction(mode, capability);
 
   let userQuestion = input.userMessage.trim();
   let userMessageTruncated = false;
@@ -148,24 +214,48 @@ export function buildPrompt(input: BuildPromptInput): BuiltPrompt {
   const effectiveUserLimit = Math.min(configuredUserLimit, budgetUserLimit);
 
   if (userQuestion.length > effectiveUserLimit) {
-    userQuestion = `${userQuestion.slice(0, effectiveUserLimit)}\n[mensagem do usuário truncada por limite de caracteres]`;
+    const sliceLen = Math.max(16, effectiveUserLimit - USER_TRUNCATED_NOTICE.length);
+    userQuestion = `${userQuestion.slice(0, sliceLen)}${USER_TRUNCATED_NOTICE}`;
     userMessageTruncated = true;
     truncated = true;
   }
 
-  let activeSqlBlock = input.activeSql?.trim()
-    ? `Query ativa no editor:\n\`\`\`sql\n${input.activeSql.trim()}\n\`\`\``
+  const trimmedActiveSql = input.activeSql?.trim() ?? '';
+  let activeSqlBlock = trimmedActiveSql
+    ? `Query ativa no editor:\n\`\`\`sql\n${trimmedActiveSql}\n\`\`\``
+    : '';
+  let antiPatternSummary = '';
+
+  if (capability === 'detect_antipatterns' && trimmedActiveSql) {
+    const detected = detectSqlAntiPatterns(trimmedActiveSql);
+    if (detected.length > 0) {
+      const summaryLines = detected.map((item) => `- [${item.code}] ${item.detail}`).join('\n');
+      antiPatternSummary = `\n\nAnti-patterns pré-detectados:\n${summaryLines}`;
+    }
+  }
+
+  const selectedTableClean = input.selectedTable?.trim().slice(0, 128) || undefined;
+  const selectedFocusLine = selectedTableClean
+    ? `Tabela selecionada no explorador: ${selectedTableClean}`
     : '';
 
-  const fixedOverhead = systemInstruction.length + userQuestion.length + 64;
-  let remainingBudget = Math.max(128, maxChars - fixedOverhead);
+  const fixedOverhead =
+    systemInstruction.length + userQuestion.length + selectedFocusLine.length + 64;
+  let remainingBudget = Math.max(0, maxChars - fixedOverhead);
 
   if (activeSqlBlock.length > Math.floor(remainingBudget * 0.45)) {
-    const allowedSqlChars = Math.max(80, Math.floor(remainingBudget * 0.45));
-    activeSqlBlock = `${activeSqlBlock.slice(0, allowedSqlChars)}\n-- [sql ativo truncado]\n\`\`\``;
+    const suffix = '\n-- [sql ativo truncado]\n```';
+    const allowedSqlChars = Math.max(32, Math.floor(remainingBudget * 0.45) - suffix.length);
+    activeSqlBlock = `${activeSqlBlock.slice(0, allowedSqlChars)}${suffix}`;
     truncated = true;
   }
-  remainingBudget = Math.max(80, remainingBudget - activeSqlBlock.length);
+  if (
+    antiPatternSummary &&
+    activeSqlBlock.length + antiPatternSummary.length <= Math.floor(remainingBudget * 0.55)
+  ) {
+    activeSqlBlock = `${activeSqlBlock}${antiPatternSummary}`;
+  }
+  remainingBudget = Math.max(0, remainingBudget - activeSqlBlock.length);
 
   // Aloca até 65% do orçamento restante para o schema e 35% para o histórico recente
   const rawHistory = input.history ?? [];
@@ -183,13 +273,16 @@ export function buildPrompt(input: BuildPromptInput): BuiltPrompt {
     usedHistoryChars += entry.content.length;
   }
 
-  const schemaBudget = Math.max(80, remainingBudget - usedHistoryChars);
-  const schemaSection = buildSchemaSection(input.schema, schemaBudget);
+  const schemaBudget = Math.max(64, remainingBudget - usedHistoryChars);
+  const schemaSection = buildSchemaSection(input.schema, schemaBudget, selectedTableClean);
   if (schemaSection.truncated) {
     truncated = true;
   }
 
   const userParts = [schemaSection.text];
+  if (selectedFocusLine) {
+    userParts.push(selectedFocusLine);
+  }
   if (activeSqlBlock) {
     userParts.push(activeSqlBlock);
   }
@@ -204,7 +297,16 @@ export function buildPrompt(input: BuildPromptInput): BuiltPrompt {
     systemInstruction.length + messages.reduce((acc, item) => acc + item.content.length, 0);
 
   return {
-    estimatedTokens: estimateTokens('x'.repeat(totalChars)),
+    capability,
+    contextSummary: {
+      ...(input.schema.database ? { database: input.schema.database } : {}),
+      hasActiveSql: Boolean(trimmedActiveSql),
+      historyCount: keptHistory.length,
+      includedTables: schemaSection.includedTables,
+      ...(selectedTableClean ? { selectedTable: selectedTableClean } : {}),
+      totalTables: input.schema.tables.length,
+    },
+    estimatedTokens: Math.ceil(totalChars / 4),
     messages,
     recommendedTask: mode,
     systemInstruction,

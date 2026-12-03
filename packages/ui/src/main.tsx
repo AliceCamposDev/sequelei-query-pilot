@@ -7,8 +7,6 @@ import '@fontsource/inter/700.css';
 import '@fontsource/jetbrains-mono/400.css';
 
 import { App } from './App';
-import { hydratePreferences } from './store/preferencesSlice';
-import { loadPreferences } from './store/preferencesSync';
 import { store } from './store/store';
 import './styles.css';
 import './styles/tokens.css';
@@ -20,7 +18,3 @@ createRoot(document.getElementById('root')!).render(
     </Provider>
   </StrictMode>,
 );
-
-void loadPreferences()
-  .then((preferences) => store.dispatch(hydratePreferences(preferences)))
-  .catch(() => undefined);

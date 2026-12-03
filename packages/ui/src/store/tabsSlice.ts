@@ -14,6 +14,7 @@ export interface QueryTab {
   cursor?: TabCursor;
   dirty: boolean;
   id: string;
+  savedQueryId?: string;
   scroll?: TabScroll;
   sql: string;
   title: string;
@@ -105,6 +106,19 @@ const tabsSlice = createSlice({
         tab.scroll = action.payload.scroll;
       }
     },
+    markTabSaved(
+      state,
+      action: PayloadAction<{ id: string; savedQueryId: string; title?: string }>,
+    ) {
+      const tab = state.tabs.find((item) => item.id === action.payload.id);
+      if (tab) {
+        tab.dirty = false;
+        tab.savedQueryId = action.payload.savedQueryId;
+        if (action.payload.title) {
+          tab.title = action.payload.title;
+        }
+      }
+    },
     cycleTab(state, action: PayloadAction<'next' | 'prev' | undefined>) {
       if (state.tabs.length <= 1) return;
       const currentIndex = state.tabs.findIndex((tab) => tab.id === state.activeTabId);
@@ -134,6 +148,7 @@ export const {
   updateTabSql,
   updateTabCursor,
   updateTabScroll,
+  markTabSaved,
   cycleTab,
   hydrateTabs,
 } = tabsSlice.actions;

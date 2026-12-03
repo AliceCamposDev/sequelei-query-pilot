@@ -36,12 +36,18 @@ impl fmt::Display for SecretString {
 
 impl Drop for SecretString {
     fn drop(&mut self) {
-        // SAFETY: preencher com zeros (`0u8`) preserva UTF-8 válido antes de limpar o buffer.
+        // SAFETY: gravações voláteis impedem dead-store elimination pelo compilador
+        // e zeram toda a capacidade alocada antes da desalocação.
         unsafe {
-            self.0.as_bytes_mut().fill(0);
+            let vec = self.0.as_mut_vec();
+            let cap = vec.capacity();
+            let ptr = vec.as_mut_ptr();
+            for offset in 0..cap {
+                std::ptr::write_volatile(ptr.add(offset), 0);
+            }
+            vec.clear();
         }
         compiler_fence(Ordering::SeqCst);
-        self.0.clear();
     }
 }
 

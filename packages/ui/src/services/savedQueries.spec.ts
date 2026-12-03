@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  computeSimpleLineDiff,
   deleteSavedQueryCommand,
+  duplicateSavedQueryCommand,
+  filterSavedQueries,
   listSavedQueriesCommand,
   listSavedQueryVersionsCommand,
   MAX_SAVED_QUERY_VERSIONS,
+  moveSavedQueryFolderCommand,
+  renameSavedQueryCommand,
+  restoreSavedQueryVersionCommand,
   saveQueryCommand,
 } from './savedQueries';
 
@@ -78,5 +84,48 @@ describe('serviço de savedQueries (CRUD + versionamento leve)', () => {
         sql: 'select * from dbo.Pedidos;',
       },
     });
+  });
+
+  it('renomeia, duplica, move de pasta, filtra por nome/conteúdo e restaura versão anterior com diff', async () => {
+    const original = await saveQueryCommand({
+      folder: 'Comercial',
+      name: 'Vendas Base',
+      sql: 'select Id\nfrom dbo.Pedidos;',
+    });
+
+    const updated = await saveQueryCommand({
+      folder: 'Comercial',
+      id: original.id,
+      name: 'Vendas Base',
+      sql: 'select Id, Total\nfrom dbo.Pedidos;',
+    });
+    expect(updated.versionCount).toBe(2);
+
+    const renamed = await renameSavedQueryCommand(updated, 'Vendas 2026');
+    expect(renamed.name).toBe('Vendas 2026');
+
+    const moved = await moveSavedQueryFolderCommand(renamed, 'Financeiro');
+    expect(moved.folder).toBe('Financeiro');
+
+    const duplicated = await duplicateSavedQueryCommand(moved);
+    expect(duplicated.id).not.toBe(moved.id);
+    expect(duplicated.name).toBe('Vendas 2026 (cópia)');
+    expect(duplicated.folder).toBe('Financeiro');
+
+    const all = await listSavedQueriesCommand();
+    expect(all).toHaveLength(2);
+    expect(filterSavedQueries(all, 'cópia')).toHaveLength(1);
+    expect(filterSavedQueries(all, 'dbo.Pedidos')).toHaveLength(2);
+
+    const versions = await listSavedQueryVersionsCommand(moved.id);
+    const v1 = versions.find((v) => v.versionNumber === 1)!;
+    const diff = computeSimpleLineDiff(v1.sql, moved.sql);
+    expect(diff.some((line) => line.type === 'removed' && line.text === 'select Id')).toBe(true);
+    expect(diff.some((line) => line.type === 'added' && line.text === 'select Id, Total')).toBe(
+      true,
+    );
+
+    const restored = await restoreSavedQueryVersionCommand(moved, v1);
+    expect(restored.sql).toBe(v1.sql);
   });
 });

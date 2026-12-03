@@ -123,6 +123,39 @@ async function installMockTauriBridge(page: Page) {
             return `C:/exports/${args.path}`;
           }
 
+          if (command === 'load_chat_history') return [];
+          if (command === 'save_chat_message') return null;
+          if (command === 'set_chat_feedback') return undefined;
+          if (command === 'clear_chat_history') return undefined;
+          if (command === 'load_chat_backup_config') {
+            return {
+              enabled: true,
+              folder: 'chat-backups',
+              intervalMinutes: 60,
+              lastBackupEpochSecs: 0,
+              maxBytes: 1_048_576,
+            };
+          }
+          if (command === 'save_chat_backup_config') {
+            const { config } = payload as { config: unknown };
+            return config;
+          }
+          if (command === 'list_saved_query_versions') {
+            const { id } = payload as { id: string };
+            const match = readQueries().find((q) => q.id === id);
+            return match
+              ? [
+                  {
+                    createdAt: match.updatedAt,
+                    id: 1,
+                    savedQueryId: match.id,
+                    sql: match.sql,
+                    versionNumber: match.versionCount,
+                  },
+                ]
+              : [];
+          }
+
           return undefined;
         },
       },
@@ -240,5 +273,22 @@ test.describe('Fase 2 — Fluxos E2E críticos e Demo', () => {
     const restoredTablist = page.getByRole('tablist', { name: 'Abas de consulta' });
     await expect(restoredTablist.getByRole('tab')).toHaveCount(2);
     await expect(restoredTablist.getByRole('tab', { name: /dbo\.TBResultados/ })).toBeVisible();
+  });
+
+  test('abre configurações (Ctrl+,), altera tema para claro e persiste preferência', async ({
+    page,
+  }) => {
+    await installMockTauriBridge(page);
+    await page.goto('/');
+
+    await page.keyboard.press('Control+,');
+    const settingsDialog = page.getByTestId('settings-dialog');
+    await expect(settingsDialog).toBeVisible();
+
+    await settingsDialog.getByLabel('Tema da interface').selectOption('light');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+    await settingsDialog.getByRole('button', { name: 'Concluir' }).click();
+    await expect(settingsDialog).toBeHidden();
   });
 });

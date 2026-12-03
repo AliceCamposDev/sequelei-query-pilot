@@ -33,6 +33,8 @@ interface OpenAiChatPayload {
  * Provedor compatível com a API OpenAI (`/chat/completions`):
  * funciona com OpenAI, Ollama local (`http://127.0.0.1:11434/v1`), LM Studio, vLLM e gateways corporativos.
  */
+const MAX_SSE_BUFFER_CHARS = 256 * 1024;
+
 export class OpenAiCompatibleProvider implements LlmProvider {
   readonly complexModel: string;
   readonly defaultModel: string;
@@ -101,14 +103,15 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         }),
         headers: this.buildHeaders(),
         method: 'POST',
+        redirect: 'error',
         ...(signal ? { signal } : {}),
       });
-    } catch (err) {
+    } catch {
       if (signal?.aborted) {
         throw new LlmProviderError('Requisição ao LLM cancelada ou expirada.', 'TIMEOUT', 504);
       }
       throw new LlmProviderError(
-        `Falha de rede no provedor ${this.name}: ${err instanceof Error ? err.message : String(err)}`,
+        `Falha de rede ao contatar provedor ${this.name}.`,
         'NETWORK',
         502,
       );
@@ -116,9 +119,10 @@ export class OpenAiCompatibleProvider implements LlmProvider {
 
     const body = (await response.json().catch(() => ({}))) as OpenAiChatPayload;
     if (!response.ok) {
+      const errorCode = response.status === 401 || response.status === 403 ? 'AUTH' : 'UPSTREAM';
       throw new LlmProviderError(
-        `Erro no provedor ${this.name}: ${body.error?.message ?? `HTTP ${response.status}`}`,
-        'UPSTREAM',
+        `Erro no provedor ${this.name}: HTTP ${response.status}`,
+        errorCode,
         response.status >= 400 && response.status < 600 ? response.status : 502,
       );
     }
@@ -153,26 +157,32 @@ export class OpenAiCompatibleProvider implements LlmProvider {
           model,
           stream: true,
           ...(typeof request.temperature === 'number' ? { temperature: request.temperature } : {}),
+          ...(typeof request.maxOutputTokens === 'number'
+            ? { max_tokens: request.maxOutputTokens }
+            : {}),
         }),
         headers: this.buildHeaders(),
         method: 'POST',
+        redirect: 'error',
         ...(signal ? { signal } : {}),
       });
-    } catch (err) {
+    } catch {
       if (signal?.aborted) {
         throw new LlmProviderError('Stream do LLM cancelado ou expirado.', 'TIMEOUT', 504);
       }
       throw new LlmProviderError(
-        `Falha de rede ao iniciar stream em ${this.name}: ${err instanceof Error ? err.message : String(err)}`,
+        `Falha de rede ao iniciar stream em ${this.name}.`,
         'NETWORK',
         502,
       );
     }
 
     if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined);
+      const errorCode = response.status === 401 || response.status === 403 ? 'AUTH' : 'UPSTREAM';
       throw new LlmProviderError(
         `Erro no stream do provedor ${this.name}: HTTP ${response.status}`,
-        'UPSTREAM',
+        errorCode,
         response.status >= 400 && response.status < 600 ? response.status : 502,
       );
     }
@@ -180,6 +190,30 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let completed = false;
+
+    const parseLine = (rawLine: string): LlmStreamChunk | null => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return null;
+      const jsonPart = line.slice(5).trim();
+      if (!jsonPart || jsonPart === '[DONE]') return null;
+
+      let parsed: OpenAiChatPayload;
+      try {
+        parsed = JSON.parse(jsonPart) as OpenAiChatPayload;
+      } catch {
+        throw new LlmProviderError(
+          `Evento SSE malformado recebido de ${this.name}.`,
+          'UPSTREAM',
+          502,
+        );
+      }
+      if (parsed.error?.message) {
+        throw new LlmProviderError(`Erro durante stream em ${this.name}.`, 'UPSTREAM', 502);
+      }
+      const text = parsed.choices?.[0]?.delta?.content ?? '';
+      return text ? { done: false, model, provider: this.name, text } : null;
+    };
 
     try {
       while (true) {
@@ -187,23 +221,30 @@ export class OpenAiCompatibleProvider implements LlmProvider {
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+          throw new LlmProviderError('Buffer SSE excedeu o limite de segurança.', 'UPSTREAM', 502);
+        }
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const jsonPart = line.slice(5).trim();
-          if (!jsonPart || jsonPart === '[DONE]') continue;
-
-          const parsed = JSON.parse(jsonPart) as OpenAiChatPayload;
-          const text = parsed.choices?.[0]?.delta?.content ?? '';
-          if (text) {
-            yield { done: false, model, provider: this.name, text };
-          }
+          const chunk = parseLine(rawLine);
+          if (chunk) yield chunk;
         }
       }
+
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          const chunk = parseLine(rawLine);
+          if (chunk) yield chunk;
+        }
+      }
+      completed = true;
     } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
 

@@ -22,8 +22,11 @@ export function ContextMenu({ isOpen, items, onClose, position, title }: Context
   useEffect(() => {
     if (!isOpen) return;
 
-    // Foca o primeiro item ao abrir
-    itemRefs.current[0]?.focus();
+    // Foca o primeiro item habilitado ao abrir
+    const firstEnabledIndex = items.findIndex((item) => !item.disabled);
+    if (firstEnabledIndex >= 0) {
+      itemRefs.current[firstEnabledIndex]?.focus();
+    }
 
     const handleClickOutside = (event: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
@@ -45,21 +48,42 @@ export function ContextMenu({ isOpen, items, onClose, position, title }: Context
       document.removeEventListener('pointerdown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, items, onClose]);
 
   if (!isOpen || items.length === 0) return null;
+
+  const findNextEnabledIndex = (start: number, step: 1 | -1): number => {
+    for (let offset = 1; offset <= items.length; offset += 1) {
+      const candidate = (start + step * offset + items.length) % items.length;
+      if (!items[candidate]?.disabled) {
+        return candidate;
+      }
+    }
+    return start;
+  };
 
   const handleItemKeyDown = (event: React.KeyboardEvent, index: number) => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      const nextIndex = (index + 1) % items.length;
-      itemRefs.current[nextIndex]?.focus();
+      itemRefs.current[findNextEnabledIndex(index, 1)]?.focus();
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      const prevIndex = (index - 1 + items.length) % items.length;
-      itemRefs.current[prevIndex]?.focus();
+      itemRefs.current[findNextEnabledIndex(index, -1)]?.focus();
     }
   };
+
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const estimatedWidth = 220;
+  const estimatedHeight = Math.min(360, items.length * 36 + 16);
+  const clampedLeft = Math.max(
+    8,
+    Math.min(position.x, Math.max(8, viewportWidth - estimatedWidth)),
+  );
+  const clampedTop = Math.max(
+    8,
+    Math.min(position.y, Math.max(8, viewportHeight - estimatedHeight)),
+  );
 
   return (
     <div
@@ -67,7 +91,7 @@ export function ContextMenu({ isOpen, items, onClose, position, title }: Context
       className="context-menu"
       role="menu"
       aria-label={title ?? 'Menu de contexto'}
-      style={{ left: position.x, top: position.y }}
+      style={{ left: clampedLeft, top: clampedTop }}
     >
       {items.map((item, index) => (
         <button

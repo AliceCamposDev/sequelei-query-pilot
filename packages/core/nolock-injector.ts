@@ -71,6 +71,11 @@ export function findTableReferences(tokens: readonly Token[]): TableReference[] 
     const lower = token.text.toLowerCase();
     if (lower !== 'from' && lower !== 'join') continue;
 
+    // Ignora `FROM` dentro de expressões como `TRIM(' ' FROM col)` ou `EXTRACT(YEAR FROM col)`
+    if (lower === 'from' && isInsideFunctionCall(codeTokens, index)) {
+      continue;
+    }
+
     const allowCommaList = lower === 'from';
     let cursor = index + 1;
 
@@ -163,6 +168,23 @@ export function injectNolock(
   return verbose ? { sql: output, warnings } : output;
 }
 
+function isInsideFunctionCall(codeTokens: readonly Token[], tokenIndex: number): boolean {
+  let depth = 0;
+  for (let i = tokenIndex - 1; i >= 0; i -= 1) {
+    const t = codeTokens[i]!;
+    if (t.text === ')') {
+      depth += 1;
+    } else if (t.text === '(') {
+      if (depth === 0) {
+        const beforeParen = codeTokens[i - 1];
+        return Boolean(beforeParen && beforeParen.kind === 'function');
+      }
+      depth -= 1;
+    }
+  }
+  return false;
+}
+
 function collectCteNames(codeTokens: readonly Token[]): Set<string> {
   const cteNames = new Set<string>();
 
@@ -170,9 +192,23 @@ function collectCteNames(codeTokens: readonly Token[]): Set<string> {
     const token = codeTokens[index];
     if (!token || token.kind !== 'keyword' || token.text.toLowerCase() !== 'with') continue;
 
-    const prevText = codeTokens[index - 1]?.text;
-    const isCteStart = index === 0 || prevText === ';' || prevText === '(';
-    if (!isCteStart) continue;
+    const prevToken = codeTokens[index - 1];
+    // Não confundir `table with (nolock)` com início de CTE `with cte as (...)`
+    if (codeTokens[index + 1]?.text === '(') continue;
+    const nextToken = codeTokens[index + 1];
+    if (!nextToken || (nextToken.kind !== 'identifier' && nextToken.kind !== 'function')) continue;
+
+    let probeCheck = index + 2;
+    if (codeTokens[probeCheck]?.text === '(') {
+      const closed = findMatchingParen(codeTokens, probeCheck);
+      if (closed === -1) continue;
+      probeCheck = closed + 1;
+    }
+    const isCteShape =
+      codeTokens[probeCheck]?.text.toLowerCase() === 'as' &&
+      codeTokens[probeCheck + 1]?.text === '(';
+    if (!isCteShape && prevToken && prevToken.text !== ';' && prevToken.text !== '(') continue;
+    if (!isCteShape) continue;
 
     let cursor = index + 1;
 
@@ -218,6 +254,7 @@ function parseTableItem(
   if (
     !firstToken ||
     firstToken.text === '(' ||
+    firstToken.text.startsWith('@') ||
     (firstToken.kind !== 'identifier' && firstToken.kind !== 'function')
   ) {
     return null;
@@ -268,7 +305,12 @@ function parseTableItem(
 
   if (candidate?.kind === 'keyword' && candidate.text.toLowerCase() === 'as') {
     const aliasToken = codeTokens[next + 1];
-    if (aliasToken && (aliasToken.kind === 'identifier' || aliasToken.kind === 'function')) {
+    if (
+      aliasToken &&
+      (aliasToken.kind === 'identifier' ||
+        aliasToken.kind === 'function' ||
+        aliasToken.kind === 'type')
+    ) {
       alias = aliasToken.text;
       endOffset = aliasToken.end;
       next += 2;
@@ -276,7 +318,9 @@ function parseTableItem(
   } else if (
     candidate &&
     (candidate.kind === 'identifier' ||
-      (candidate.kind === 'function' && parseLegacyNolockHint(codeTokens, next + 1) !== -1)) &&
+      candidate.kind === 'type' ||
+      (candidate.kind === 'function' &&
+        (codeTokens[next + 1]?.text !== '(' || parseLegacyHint(codeTokens, next + 1) !== null))) &&
     !CLAUSE_STOP_KEYWORDS.has(candidate.text.toLowerCase())
   ) {
     alias = candidate.text;
@@ -305,10 +349,13 @@ function parseTableItem(
       next = closeParen + 1;
     }
   } else if (codeTokens[next]?.text === '(') {
-    const legacyHintEnd = parseLegacyNolockHint(codeTokens, next);
-    if (legacyHintEnd !== -1) {
-      hasNolock = true;
-      next = legacyHintEnd + 1;
+    const legacyHint = parseLegacyHint(codeTokens, next);
+    if (legacyHint) {
+      hasNolock = legacyHint.hasNolock;
+      if (!hasNolock) {
+        existingHint = legacyHint.rawHint;
+      }
+      next = legacyHint.closeParen + 1;
     }
   }
 
@@ -332,18 +379,57 @@ function parseTableItem(
   return { nextIndex: next, reference };
 }
 
-function parseLegacyNolockHint(codeTokens: readonly Token[], openParenIndex: number): number {
-  if (codeTokens[openParenIndex]?.text !== '(') return -1;
+const LEGACY_TABLE_HINTS = new Set([
+  'fastfirstrow',
+  'forcescan',
+  'forceseek',
+  'holdlock',
+  'index',
+  'nolock',
+  'nowait',
+  'paglock',
+  'readcommitted',
+  'readcommittedlock',
+  'readpast',
+  'readuncommitted',
+  'repeatableread',
+  'rowlock',
+  'serializable',
+  'snapshot',
+  'tablock',
+  'tablockx',
+  'updlock',
+  'xlock',
+]);
+
+function parseLegacyHint(
+  codeTokens: readonly Token[],
+  openParenIndex: number,
+): { closeParen: number; hasNolock: boolean; rawHint: string } | null {
+  if (codeTokens[openParenIndex]?.text !== '(') return null;
 
   const closeParen = findMatchingParen(codeTokens, openParenIndex);
-  if (closeParen === -1) return -1;
+  if (closeParen === -1) return null;
 
   const inner = codeTokens.slice(openParenIndex + 1, closeParen);
-  const isNolock =
-    inner.length === 1 &&
-    (inner[0]?.kind === 'nolock' || inner[0]?.text.toLowerCase() === 'readuncommitted');
+  if (inner.length === 0) return null;
 
-  return isNolock ? closeParen : -1;
+  const firstLower = inner[0]!.text.toLowerCase();
+  if (!LEGACY_TABLE_HINTS.has(firstLower)) return null;
+
+  const hasNolock = inner.some(
+    (token) => token.kind === 'nolock' || token.text.toLowerCase() === 'readuncommitted',
+  );
+  return {
+    closeParen,
+    hasNolock,
+    rawHint: `(${formatCompactTokens(inner)})`,
+  };
+}
+
+function parseLegacyNolockHint(codeTokens: readonly Token[], openParenIndex: number): number {
+  const parsed = parseLegacyHint(codeTokens, openParenIndex);
+  return parsed?.hasNolock ? parsed.closeParen : -1;
 }
 
 function findMatchingParen(codeTokens: readonly Token[], openParenIndex: number): number {

@@ -13,6 +13,7 @@
     "./nolock-injector": "./nolock-injector.ts",
     "./prompt-builder": "./prompt-builder.ts",
     "./risk-classifier": "./risk-classifier.ts",
+    "./sql-capabilities": "./sql-capabilities.ts",
     "./sql-pipeline": "./sql-pipeline.ts",
     "./sql-validator": "./sql-validator.ts"
   },

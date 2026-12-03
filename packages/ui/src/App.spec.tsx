@@ -411,4 +411,120 @@ describe('App integration', () => {
     const confirmInput = screen.getByTestId('confirm-input') as HTMLInputElement;
     expect(confirmInput.placeholder).toBe('CONFIRMAR EM PRODUÇÃO');
   });
+
+  it('selecionar tabela no explorador enriquece context chips e SqlBlock Aplicar/Executar respeita classificação de risco (Dias 75–77)', async () => {
+    const invoke = vi.fn<(command: string, payload?: unknown) => Promise<unknown>>(
+      async (command) => {
+        if (command === 'ping') return 'pong';
+        if (command === 'list_connections') return [];
+        if (command === 'load_app_state') return { activeTabId: null, tabs: [] };
+        if (command === 'list_saved_queries') return [];
+        if (command === 'load_chat_history') return [];
+        if (command === 'load_chat_backup_config') {
+          return {
+            enabled: true,
+            folder: 'chat-backups',
+            intervalMinutes: 60,
+            lastBackupEpochSecs: 0,
+            maxBytes: 1_048_576,
+          };
+        }
+        if (command === 'save_chat_message') return null;
+        if (command === 'send_agent_message') {
+          return {
+            attempts: 1,
+            model: 'gemini-3.8-flash',
+            provider: 'gemini',
+            text: [
+              'Sugestão de leitura e escrita:',
+              '```sql',
+              'select top 5 * from dbo.TBResultados with (nolock);',
+              '```',
+              '```sql',
+              'delete from dbo.TBResultados;',
+              '```',
+            ].join('\n'),
+          };
+        }
+        return undefined;
+      },
+    );
+
+    window.__TAURI__ = {
+      core: {
+        invoke: invoke as unknown as <T>(command: string, payload?: unknown) => Promise<T>,
+      },
+    };
+
+    renderApp();
+
+    // Seleciona a tabela TBResultados no explorador -> chip de tabela selecionada aparece no chat
+    fireEvent.click(screen.getByText('TBResultados'));
+    const selectedChip = await screen.findByTestId('chat-context-chip-selected-table');
+    expect(selectedChip.textContent).toContain('dbo.TBResultados');
+
+    // Envia pergunta para a IA
+    fireEvent.change(screen.getByRole('textbox', { name: 'Mensagem para a IA' }), {
+      target: { value: 'Sugira consultas para TBResultados' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' }));
+
+    const blocks = await screen.findAllByTestId('chat-sql-block');
+    expect(blocks).toHaveLength(2);
+
+    // Verifica que o payload enviado à IA incluiu a tabela selecionada
+    const sendCall = invoke.mock.calls.find(([cmd]) => cmd === 'send_agent_message');
+    const sentPayload = sendCall?.[1] as {
+      payload: { messages: Array<{ content: string }> };
+    };
+    expect(sentPayload.payload.messages[0]?.content).toContain(
+      'Tabela selecionada no explorador: dbo.TBResultados',
+    );
+
+    // Clicar em Aplicar no 1º bloco substitui o conteúdo da aba ativa (sem criar nova aba)
+    const tabsBefore = screen.getAllByRole('tab').length;
+    const applyButtons = screen.getAllByRole('button', { name: 'Aplicar' });
+    fireEvent.click(applyButtons[0]!);
+    expect(screen.getAllByRole('tab')).toHaveLength(tabsBefore);
+    expect(
+      (screen.getByRole('textbox', { name: 'Monaco SQL editor' }) as HTMLTextAreaElement).value,
+    ).toBe('select top 5 * from dbo.TBResultados with (nolock);');
+
+    // Clicar em Executar no 2º bloco (DELETE sem WHERE) aplica na aba ativa E abre ConfirmDialog de risco alto
+    const executeButtons = screen.getAllByRole('button', { name: 'Executar' });
+    fireEvent.click(executeButtons[1]!);
+
+    expect(
+      (screen.getByRole('textbox', { name: 'Monaco SQL editor' }) as HTMLTextAreaElement).value,
+    ).toBe('delete from dbo.TBResultados;');
+    expect(await screen.findByTestId('confirm-dialog')).not.toBeNull();
+  });
+
+  it('botão Formatar e atalho Ctrl+Shift+F formatam SQL respeitando preferência lowercaseKeywords', () => {
+    renderApp();
+
+    const editor = screen.getByRole('textbox', {
+      name: 'Monaco SQL editor',
+    }) as HTMLTextAreaElement;
+    fireEvent.change(editor, {
+      target: { value: 'SELECT Id, Nome FROM dbo.Clientes WHERE Ativo = 1' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Formatar' }));
+    expect(editor.value).toContain('select');
+    expect(editor.value).toContain('from dbo.Clientes');
+    expect(editor.value).toContain('where Ativo = 1');
+
+    // Abre Configurações e desativa lowercaseKeywords -> Ctrl+Shift+F preserva palavras-chave em MAIÚSCULAS
+    fireEvent.click(screen.getByRole('button', { name: 'Configurações' }));
+    fireEvent.click(screen.getByLabelText(/Formatar palavras-chave SQL em minúsculas/i));
+    fireEvent.click(screen.getByRole('button', { name: 'Concluir' }));
+
+    fireEvent.change(editor, {
+      target: { value: 'SELECT Id, Nome FROM dbo.Clientes WHERE Ativo = 1' },
+    });
+    fireEvent.keyDown(window, { ctrlKey: true, key: 'F', shiftKey: true });
+    expect(editor.value).toContain('SELECT');
+    expect(editor.value).toContain('FROM dbo.Clientes');
+  });
 });

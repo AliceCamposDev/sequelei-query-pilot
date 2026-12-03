@@ -56,15 +56,15 @@ pub fn validate_showplan_sql(sql: &str) -> Result<(), ExecutionPlanError> {
 
     let stripped = strip_sql_comments_and_strings(sql);
 
-    // Rejeita separador de batch `GO` em linha própria
+    // Rejeita separador de batch `GO` em linha própria (sem fatiamento inseguro em UTF-8 multi-byte)
     for line in stripped.lines() {
         let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("go")
-            || (trimmed.len() > 2
-                && trimmed[..2].eq_ignore_ascii_case("go")
-                && trimmed[2..].trim_start().chars().all(|c| c.is_ascii_digit())
-                && trimmed.as_bytes()[2].is_ascii_whitespace())
-        {
+        let bytes = trimmed.as_bytes();
+        let is_go_with_count = bytes.len() > 2
+            && bytes[..2].eq_ignore_ascii_case(b"go")
+            && bytes[2].is_ascii_whitespace()
+            && trimmed[3..].trim_start().chars().all(|c| c.is_ascii_digit());
+        if trimmed.eq_ignore_ascii_case("go") || is_go_with_count {
             return Err(ExecutionPlanError::UnsafeSql(
                 "múltiplos batches (GO) não são permitidos no plano de execução".to_string(),
             ));
@@ -108,15 +108,58 @@ fn strip_sql_comments_and_strings(sql: &str) -> String {
             }
             continue;
         }
+        // Comentário de bloco aninhado T-SQL `/* /* ... */ */`
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
+            let mut comment_depth = 1usize;
+            while i < bytes.len() && comment_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    comment_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Identificador entre aspas duplas `"..."` (evita confundir `'`/`--`/`/*` dentro de alias)
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
                 }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        // Identificador entre colchetes `[...]`
+        if bytes[i] == b'[' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b']' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             out.push(' ');
             continue;
         }
@@ -223,14 +266,18 @@ pub fn parse_showplan_xml(xml: &str) -> Result<ExecutionPlan, ExecutionPlanError
             extract_attr(tag_header, "LogicalOp").unwrap_or_else(|| physical_op.clone());
         let estimate_rows = extract_attr(tag_header, "EstimateRows")
             .and_then(|value| value.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
         let subtree_cost = extract_attr(tag_header, "EstimatedTotalSubtreeCost")
             .and_then(|value| value.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
         let estimated_cpu = extract_attr(tag_header, "EstimatedCPU")
-            .and_then(|value| value.parse::<f64>().ok());
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let estimated_io = extract_attr(tag_header, "EstimatedIO")
-            .and_then(|value| value.parse::<f64>().ok());
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
 
         let description = build_operator_description(&physical_op, &logical_op, section);
 
@@ -416,11 +463,27 @@ fn extract_missing_index_suggestions(xml: &str) -> Vec<String> {
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let rest = &tag[start..];
-    let end = rest.find('"')?;
-    Some(unescape_xml(&rest[..end]))
+    let bytes = tag.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut cursor = 0usize;
+
+    while let Some(pos) = tag[cursor..].find(name) {
+        let abs = cursor + pos;
+        let preceded_by_ws = abs > 0 && bytes[abs - 1].is_ascii_whitespace();
+        let eq_pos = abs + name_bytes.len();
+        if preceded_by_ws && eq_pos + 1 < bytes.len() && bytes[eq_pos] == b'=' {
+            let quote = bytes[eq_pos + 1];
+            if quote == b'"' || quote == b'\'' {
+                let val_start = eq_pos + 2;
+                let rest = &tag[val_start..];
+                if let Some(end) = rest.find(quote as char) {
+                    return Some(unescape_xml(&rest[..end]));
+                }
+            }
+        }
+        cursor = abs + name_bytes.len();
+    }
+    None
 }
 
 fn unescape_xml(value: &str) -> String {

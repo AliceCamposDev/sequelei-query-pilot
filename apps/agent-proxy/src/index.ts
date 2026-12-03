@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { createLlmProviderFromEnv } from './llm/factory.ts';
 import { isLoopbackHost, loadSecurityConfigFromEnv } from './security.ts';
@@ -31,9 +32,11 @@ async function main(): Promise<void> {
     );
   }
 
+  const explicitInsecure = process.env.ALLOW_INSECURE_LOCALHOST?.trim().toLowerCase();
   const allowInsecureLocalhost =
-    security.allowInsecureLocalhost ||
-    (!security.tls && loopback && process.env.NODE_ENV !== 'production');
+    explicitInsecure !== undefined && explicitInsecure.length > 0
+      ? explicitInsecure === 'true'
+      : !security.tls && loopback && process.env.NODE_ENV !== 'production';
 
   const provider = createLlmProviderFromEnv(process.env);
   const running = await startAgentProxyServer({
@@ -56,12 +59,19 @@ async function main(): Promise<void> {
     validTokens: security.validTokens,
   });
 
+  const shutdown = () => {
+    void running.close().catch(() => undefined);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
   console.log(
     `[sequelei-agent-proxy] ativo em ${running.url} | provider=${provider.name} | flash=${provider.defaultModel} | pro=${provider.complexModel} | maxOut=${security.defaultMaxOutputTokens}/${security.hardMaxOutputTokens} | dailyBudget=${security.dailyRequestBudget}req/${security.dailyTokenBudget}tok`,
   );
 }
 
-const isEntrypoint = process.argv[1]?.endsWith('index.ts') || process.argv[1]?.endsWith('index.js');
+const currentFile = fileURLToPath(import.meta.url);
+const isEntrypoint = Boolean(process.argv[1] && resolve(process.argv[1]) === resolve(currentFile));
 if (isEntrypoint) {
   void main().catch((err) => {
     console.error(
